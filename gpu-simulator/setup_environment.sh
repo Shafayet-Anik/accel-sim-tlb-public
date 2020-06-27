@@ -35,14 +35,10 @@ else
     export ACCELSIM_CONFIG=release
 fi
 
-if [ ! -d "gpgpu-sim" ] ; then
+if [ ! -d "$ACCELSIM_ROOT/gpgpu-sim" ] ; then
     git clone git@github.com:accel-sim/gpgpu-sim-4.x-prerelease.git $ACCELSIM_ROOT/gpgpu-sim
 fi
 
-if [ ! "$GPGPUSIM_ROOT" = "$ACCELSIM_ROOT/gpgpu-sim" ]; then
-    source $ACCELSIM_ROOT/gpgpu-sim/setup_environment $ACCELSIM_CONFIG
-fi
-
-
+source $ACCELSIM_ROOT/gpgpu-sim/setup_environment $ACCELSIM_CONFIG
 
 export ACCELSIM_SETUP_ENVIRONMENT_WAS_RUN=1
