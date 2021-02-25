@@ -45,6 +45,8 @@ static const std::unordered_map<std::string, OpcodeChar> Turing_OpcodeMap = {
     // Tensor Core Instructions
     // Execute Tensor Core Instructions on SPECIALIZED_UNIT_3
     {"HMMA", OpcodeChar(OP_HMMA, SPECIALIZED_UNIT_3_OP)},
+    {"BMMA", OpcodeChar(OP_BMMA, SPECIALIZED_UNIT_3_OP)},
+    {"IMMA", OpcodeChar(OP_IMMA, SPECIALIZED_UNIT_3_OP)},
 
     // Double Point Instructions
     {"DADD", OpcodeChar(OP_DADD, DP_OP)},
@@ -53,7 +55,6 @@ static const std::unordered_map<std::string, OpcodeChar> Turing_OpcodeMap = {
     {"DSETP", OpcodeChar(OP_DSETP, DP_OP)},
 
     // Integer Instructions
-    {"BMMA", OpcodeChar(OP_BMMA, INTP_OP)}, ////////
     {"BMSK", OpcodeChar(OP_BMSK, INTP_OP)},
     {"BREV", OpcodeChar(OP_BREV, INTP_OP)},
     {"FLO", OpcodeChar(OP_FLO, INTP_OP)},
@@ -64,7 +65,6 @@ static const std::unordered_map<std::string, OpcodeChar> Turing_OpcodeMap = {
     {"IDP", OpcodeChar(OP_IDP, INTP_OP)},
     {"IDP4A", OpcodeChar(OP_IDP4A, INTP_OP)},
     {"IMAD", OpcodeChar(OP_IMAD, INTP_OP)},
-    {"IMMA", OpcodeChar(OP_IMMA, INTP_OP)},
     {"IMNMX", OpcodeChar(OP_IMNMX, INTP_OP)},
     {"IMUL", OpcodeChar(OP_IMUL, INTP_OP)},
     {"IMUL32I", OpcodeChar(OP_IMUL32I, INTP_OP)},
