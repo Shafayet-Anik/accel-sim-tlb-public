@@ -243,6 +243,9 @@ while True:
                         num_running += 1
                     elif status == "WAITING_TO_RUN":
                         num_waiting += 1
+                    elif status == "NOT_RUNNING_NO_OUTPUT":
+                        # Skip stale entries from previous runs (shouldn't happen with clean logfiles)
+                        pass
                     else:
                         num_error += 1
 

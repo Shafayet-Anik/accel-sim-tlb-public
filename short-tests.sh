@@ -7,6 +7,11 @@ if [ ! -n "$CUDA_INSTALL_PATH" ]; then
 	exit;
 fi
 
+# Clean old logfiles and test results to ensure fresh run
+echo "Cleaning old test results and logfiles..."
+rm -rf ./util/job_launching/logfiles/*
+echo "Logfiles cleaned."
+
 #Make the simulator
 export PATH=$CUDA_INSTALL_PATH/bin:$PATH;
 source ./gpu-simulator/setup_environment.sh

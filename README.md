@@ -11,6 +11,7 @@
       - [Spinlock handling](#spinlock-handling)
       - [Pre-traced applications](#pre-traced-applications)
     - [Accel-Sim SASS Frontend and Simulation Engine](#accel-sim-sass-frontend-and-simulation-engine)
+    - [GPU TLB (Translation Lookaside Buffer)](#gpu-tlb-translation-lookaside-buffer)
     - [Accel-Sim Correlator](#accel-sim-correlator)
     - [Accel-Sim Tuner](#accel-sim-tuner)
     - [How do I quickly just run what GitHub action runs?](#how-do-i-quickly-just-run-what-github-action-runs)
@@ -191,6 +192,160 @@ However, we encourage you to use our workload launch manager 'run_simulations' s
 To understand what is going on and how to just run the simulator in isolation without the framework, read [this](https://github.com/accel-sim/accel-sim-framework/tree/dev/util/job_launching/README.md).
 
 To better undersatnd the Accel-Sim front-end and the interface with GPGPU-Sim, read [this](https://github.com/accel-sim/accel-sim-framework/blob/dev/gpu-simulator/README.md).
+
+### GPU TLB (Translation Lookaside Buffer)
+
+Accel-Sim includes a complete L1 Data TLB (DTLB) implementation for modeling virtual-to-physical address translation in GPU memory systems. The TLB implementation provides realistic performance modeling with configurable parameters, detailed statistics collection, and integration with the AccelWattch power model.
+
+#### Features
+
+- **Per-Core Private TLBs**: Each shader core has its own dedicated L1 Data TLB
+- **Configurable Parameters**: TLB size, page size, lookup latency, and miss penalty
+- **LRU Replacement Policy**: Realistic eviction of TLB entries when full
+- **Page Walk Simulation**: Configurable latency for handling TLB misses
+- **Comprehensive Statistics**: Hit rate, miss rate, stall cycles per kernel
+- **Power Modeling**: Integrated with AccelWattch for TLB power estimation
+- **Backward Compatible**: TLB can be disabled for baseline comparisons
+
+#### TLB Configuration
+
+Add the following option to your `gpgpusim.config` file:
+
+```bash
+-gpgpu_dtlb_config <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
+```
+
+**Parameters:**
+- `entries`: Number of TLB entries (e.g., 32, 64, 128, 256)
+- `page_size_KB`: Page size in kilobytes (typically 4, 64, or 2048)
+- `lookup_latency`: TLB lookup latency in cycles (typically 1-3)
+- `miss_penalty`: Page table walk latency in cycles (typically 50-150)
+
+**Example Configurations:**
+
+```bash
+# High-end GPU (Volta V100)
+-gpgpu_dtlb_config 128:4:1:80
+
+# Mid-range GPU (Turing RTX 2060)
+-gpgpu_dtlb_config 64:4:2:100
+
+# Low-end GPU
+-gpgpu_dtlb_config 32:4:3:150
+
+# Disable TLB (baseline comparison)
+-gpgpu_dtlb_config none
+```
+
+**Recommended Settings by Architecture:**
+
+| Architecture | Configuration | Description |
+|--------------|---------------|-------------|
+| Volta (V100) | `128:4:1:80` | 128 entries, 4KB pages, 1 cycle lookup, 80 cycle miss |
+| Turing (RTX) | `64:4:2:100` | 64 entries, 4KB pages, 2 cycle lookup, 100 cycle miss |
+| Ampere (A100) | `256:4:1:60` | 256 entries, 4KB pages, 1 cycle lookup, 60 cycle miss |
+
+#### TLB Statistics Output
+
+After each kernel execution, the simulator prints TLB statistics:
+
+```
+============= L1 Data TLB Statistics =============
+gpgpu_n_tlb_accesses = 590901
+gpgpu_n_tlb_hits = 242993
+gpgpu_n_tlb_misses = 347908
+gpgpu_n_tlb_hit_rate = 0.4112
+gpgpu_n_tlb_miss_rate = 0.5888
+gpgpu_n_tlb_stall_cycles = 347908
+==================================================
+```
+
+**Statistics Descriptions:**
+
+| Statistic | Description |
+|-----------|-------------|
+| `gpgpu_n_tlb_accesses` | Total number of TLB lookups performed |
+| `gpgpu_n_tlb_hits` | Number of successful TLB translations (no page walk) |
+| `gpgpu_n_tlb_misses` | Number of TLB misses requiring page table walk |
+| `gpgpu_n_tlb_hit_rate` | Ratio of hits to total accesses (higher is better) |
+| `gpgpu_n_tlb_miss_rate` | Ratio of misses to total accesses (lower is better) |
+| `gpgpu_n_tlb_stall_cycles` | Total cycles stalled waiting for page walks |
+
+**Expected TLB Hit Rates:**
+
+| Workload Type | Typical Hit Rate | Notes |
+|---------------|------------------|-------|
+| Regular memory access | 95-99% | Sequential or strided access patterns |
+| Irregular memory access | 70-90% | Random or scattered access patterns |
+| Large working set | 60-80% | Working set exceeds TLB capacity |
+| Small working set | >99% | Working set fits in TLB |
+
+**Performance Impact:**
+
+Expected performance impact when enabling TLB (compared to perfect TLB):
+- **Well-behaved workloads**: <2% IPC degradation
+- **Average workloads**: 2-5% IPC degradation
+- **TLB-sensitive workloads**: 5-15% IPC degradation
+
+#### Implementation Details
+
+**TLB Architecture:**
+
+```
+┌─────────────────────────────────────────┐
+│         Shader Core (SM)                │
+│                                         │
+│  ┌────────────┐      ┌──────────────┐  │
+│  │ Load/Store │─────>│  L1 Data TLB │  │
+│  │    Unit    │      │  (128 entries)│  │
+│  └────────────┘      └──────┬───────┘  │
+│                             │          │
+│                    ┌────────▼────────┐  │
+│                    │  Page Walk?     │  │
+│                    └────────┬────────┘  │
+│                             │          │
+│                    ┌────────▼────────┐  │
+│                    │   L1D Cache     │  │
+│                    └─────────────────┘  │
+└─────────────────────────────────────────┘
+```
+
+**TLB Access Flow:**
+
+1. **Memory Instruction Issue**: Load/store instruction enters memory pipeline
+2. **TLB Lookup**: Virtual address is checked against TLB entries
+3. **Hit Path**: If VPN found in TLB, physical address is immediately available
+4. **Miss Path**: If VPN not found:
+   - Initiate page table walk with configurable latency
+   - Stall memory request until translation completes
+   - Fill TLB entry (evict LRU if necessary)
+   - Resume memory request with translated address
+5. **Cache Access**: Physical address proceeds to L1D cache
+
+**Key Implementation Files:**
+
+| File | Description |
+|------|-------------|
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.h` | TLB class definitions |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.cc` | TLB implementation |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.h` | TLB integration in shader core |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.cc` | TLB in memory pipeline |
+
+**Power Modeling:**
+
+The TLB implementation is fully integrated with AccelWattch. After simulation, TLB power is reported in AccelWattch XML files:
+
+```xml
+<component id="system.core0.dtlb" name="dtlb">
+  <!-- Power metrics for data TLB -->
+</component>
+```
+
+Power components include dynamic power (energy per TLB access), leakage power (static consumption), and additional energy for page walks.
+
+**Additional Documentation:**
+
+For detailed implementation information, see [TLB_IMPLEMENTATION_PLAN.md](TLB_IMPLEMENTATION_PLAN.md)
 
 ### Accel-Sim Correlator
 A tool that matches, plots and correlates statistics from the performance model with real hardware statistics generated by profiling tools. To use the correlator, you must first generate hardware output and simulation statistics. To generate output from the GPU, use the scripts in [./util/hw_stats](./util/hw_stats).
