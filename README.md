@@ -195,55 +195,67 @@ To better undersatnd the Accel-Sim front-end and the interface with GPGPU-Sim, r
 
 ### GPU TLB (Translation Lookaside Buffer)
 
-Accel-Sim includes a complete L1 Data TLB (DTLB) implementation for modeling virtual-to-physical address translation in GPU memory systems. The TLB implementation provides realistic performance modeling with configurable parameters, detailed statistics collection, and integration with the AccelWattch power model.
+Accel-Sim includes a complete multi-level TLB implementation for modeling virtual-to-physical address translation in GPU memory systems. The TLB hierarchy includes both L1 Data TLB (per-core private) and L2 TLB (unified, shared across cores), providing realistic performance modeling with configurable parameters, detailed statistics collection, and integration with the AccelWattch power model.
 
 #### Features
 
-- **Per-Core Private TLBs**: Each shader core has its own dedicated L1 Data TLB
-- **Configurable Parameters**: TLB size, page size, lookup latency, and miss penalty
+- **Multi-Level TLB Hierarchy**: L1 DTLB (per-core private) and unified L2 TLB (shared across all cores)
+- **Per-Core Private L1 TLBs**: Each shader core has its own dedicated L1 Data TLB
+- **Shared Unified L2 TLB**: Optional larger, slower TLB shared by all cores (currently serves L1 DTLBs; extensible to ITLBs)
+- **Configurable Parameters**: TLB size, page size, lookup latency, and miss penalty for both levels
 - **LRU Replacement Policy**: Realistic eviction of TLB entries when full
 - **Page Walk Simulation**: Configurable latency for handling TLB misses
-- **Comprehensive Statistics**: Hit rate, miss rate, stall cycles per kernel
+- **Comprehensive Statistics**: Hit rate, miss rate, L2 hit rate, stall cycles per kernel
 - **Power Modeling**: Integrated with AccelWattch for TLB power estimation
 - **Backward Compatible**: TLB can be disabled for baseline comparisons
 
 #### TLB Configuration
 
-Add the following option to your `gpgpusim.config` file:
+Add the following options to your `gpgpusim.config` file:
 
+**L1 Data TLB (Per-Core):**
 ```bash
 -gpgpu_dtlb_config <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
 ```
 
+**L2 TLB (Shared, Optional):**
+```bash
+-gpgpu_l2tlb_config <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
+```
+
 **Parameters:**
-- `entries`: Number of TLB entries (e.g., 32, 64, 128, 256)
+- `entries`: Number of TLB entries (e.g., 32, 64, 128, 256 for L1; 512, 1024, 2048 for L2)
 - `page_size_KB`: Page size in kilobytes (typically 4, 64, or 2048)
-- `lookup_latency`: TLB lookup latency in cycles (typically 1-3)
+- `lookup_latency`: TLB lookup latency in cycles (typically 1-3 for L1, 3-10 for L2)
 - `miss_penalty`: Page table walk latency in cycles (typically 50-150)
 
 **Example Configurations:**
 
 ```bash
-# High-end GPU (Volta V100)
+# High-end GPU (Volta V100) with L2 TLB
 -gpgpu_dtlb_config 128:4:1:80
+-gpgpu_l2tlb_config 1024:4:5:80
 
-# Mid-range GPU (Turing RTX 2060)
+# Mid-range GPU (Turing RTX 2060) with L2 TLB
 -gpgpu_dtlb_config 64:4:2:100
+-gpgpu_l2tlb_config 512:4:6:100
 
-# Low-end GPU
--gpgpu_dtlb_config 32:4:3:150
+# L1 TLB only (no L2)
+-gpgpu_dtlb_config 128:4:1:80
+-gpgpu_l2tlb_config none
 
-# Disable TLB (baseline comparison)
+# Disable all TLBs (baseline comparison)
 -gpgpu_dtlb_config none
+-gpgpu_l2tlb_config none
 ```
 
 **Recommended Settings by Architecture:**
 
-| Architecture | Configuration | Description |
-|--------------|---------------|-------------|
-| Volta (V100) | `128:4:1:80` | 128 entries, 4KB pages, 1 cycle lookup, 80 cycle miss |
-| Turing (RTX) | `64:4:2:100` | 64 entries, 4KB pages, 2 cycle lookup, 100 cycle miss |
-| Ampere (A100) | `256:4:1:60` | 256 entries, 4KB pages, 1 cycle lookup, 60 cycle miss |
+| Architecture | L1 Configuration | L2 Configuration | Description |
+|--------------|------------------|------------------|-------------|
+| Volta (V100) | `128:4:1:80` | `1024:4:5:80` | 128 L1 entries/core, 1024 L2 entries shared |
+| Turing (RTX) | `64:4:2:100` | `512:4:6:100` | 64 L1 entries/core, 512 L2 entries shared |
+| Ampere (A100) | `256:4:1:60` | `2048:4:4:60` | 256 L1 entries/core, 2048 L2 entries shared |
 
 #### TLB Statistics Output
 
@@ -289,38 +301,51 @@ Expected performance impact when enabling TLB (compared to perfect TLB):
 
 #### Implementation Details
 
-**TLB Architecture:**
+**Multi-Level TLB Architecture:**
 
 ```
 ┌─────────────────────────────────────────┐
-│         Shader Core (SM)                │
-│                                         │
+│         Shader Core 0 (SM)              │
 │  ┌────────────┐      ┌──────────────┐  │
 │  │ Load/Store │─────>│  L1 Data TLB │  │
 │  │    Unit    │      │  (128 entries)│  │
 │  └────────────┘      └──────┬───────┘  │
-│                             │          │
-│                    ┌────────▼────────┐  │
-│                    │  Page Walk?     │  │
-│                    └────────┬────────┘  │
-│                             │          │
-│                    ┌────────▼────────┐  │
-│                    │   L1D Cache     │  │
-│                    └─────────────────┘  │
-└─────────────────────────────────────────┘
+│                             │ (miss)   │
+└─────────────────────────────┼──────────┘
+                              │
+┌─────────────────────────────┼──────────┐
+│         Shader Core 1 (SM)  │          │
+│  ┌────────────┐      ┌──────┴───────┐  │
+│  │ Load/Store │─────>│  L1 Data TLB │  │
+│  │    Unit    │      │  (128 entries)│  │
+│  └────────────┘      └──────┬───────┘  │
+│                             │ (miss)   │
+└─────────────────────────────┼──────────┘
+                              │
+        ┌─────────────────────▼──────────────────────┐
+        │         Shared L2 TLB (1024 entries)       │
+        └─────────────────────┬──────────────────────┘
+                              │ (miss)
+                     ┌────────▼────────┐
+                     │   Page Walk     │
+                     │  (80-150 cycles)│
+                     └─────────────────┘
 ```
 
-**TLB Access Flow:**
+**Multi-Level TLB Access Flow:**
 
 1. **Memory Instruction Issue**: Load/store instruction enters memory pipeline
-2. **TLB Lookup**: Virtual address is checked against TLB entries
-3. **Hit Path**: If VPN found in TLB, physical address is immediately available
-4. **Miss Path**: If VPN not found:
-   - Initiate page table walk with configurable latency
+2. **L1 TLB Lookup**: Virtual address is checked against L1 TLB entries
+3. **L1 Hit Path**: If VPN found in L1 TLB, physical address is immediately available
+4. **L1 Miss Path**: If VPN not found in L1:
+   - Check shared L2 TLB (if configured)
+   - **L2 Hit**: Fill L1 TLB from L2 (no page walk needed)
+   - **L2 Miss**: Initiate page table walk with configurable latency
+5. **Page Walk** (L1 and L2 miss):
    - Stall memory request until translation completes
-   - Fill TLB entry (evict LRU if necessary)
+   - Fill both L2 and L1 TLB entry (evict LRU if necessary)
    - Resume memory request with translated address
-5. **Cache Access**: Physical address proceeds to L1D cache
+6. **Cache Access**: Physical address proceeds to L1D cache
 
 **Key Implementation Files:**
 
@@ -346,6 +371,268 @@ Power components include dynamic power (energy per TLB access), leakage power (s
 **Additional Documentation:**
 
 For detailed implementation information, see [TLB_IMPLEMENTATION_PLAN.md](TLB_IMPLEMENTATION_PLAN.md)
+
+#### Running Accel-Sim with TLB Support
+
+**Building the Simulator:**
+
+```bash
+# Navigate to simulator directory
+cd /path/to/accel-sim-framework/gpu-simulator
+
+# Source the environment setup script
+source setup_environment.sh
+
+# Clean build (if needed)
+make clean
+
+# Build with parallel jobs
+make -j8
+```
+
+**Setting Up Environment Variables:**
+
+Before running simulations, you **must** set the `LD_LIBRARY_PATH` to include the GPGPU-Sim library directory. This is critical - the simulator will fail with symbol lookup errors without it.
+
+```bash
+# Export LD_LIBRARY_PATH (adjust CUDA version as needed)
+export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+
+# Or use the full path from the repo root
+export LD_LIBRARY_PATH=$(pwd)/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+```
+
+**Running a Single Simulation:**
+
+```bash
+# Set library path
+export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+
+# Run the simulator
+./bin/release/accel-sim.out \
+  -trace /path/to/traces/kernel-1.traceg \
+  -config ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config \
+  -config ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/config_volta_islip.icnt
+```
+
+**Verifying TLB Initialization:**
+
+When the simulator starts successfully, you should see TLB initialization messages:
+
+```
+Created TLB L1D_TLB_000 for core 0: 128 entries, 4 KB pages
+Created TLB L1D_TLB_001 for core 1: 128 entries, 4 KB pages
+...
+Created shared L2 TLB: 1024 entries, 4 KB pages
+```
+
+**Verifying Multi-Level TLB Operation:**
+
+Check the simulation output for L2 TLB statistics. If L2 TLB is working correctly, you should see:
+
+```
+============= L1D_TLB_000 Statistics =============
+Total Accesses:  12345
+Total Hits:      10234
+Total Misses:    2111
+L2 Hits:         1876  ← Non-zero means L2 is serving L1 misses
+Hit Rate:        0.8289
+L2 Hit Rate:     0.8886 (88.86%) [of L1 misses]
+==================================================
+```
+
+The key indicator is **L2 Hits > 0**, which proves the L2 TLB is successfully serving L1 TLB misses and reducing page walks.
+
+#### Troubleshooting
+
+**Issue 1: Symbol Lookup Error**
+
+```
+./bin/release/accel-sim.out: symbol lookup error: undefined symbol: _ZTI10shd_warp_t
+```
+
+**Cause:** The `LD_LIBRARY_PATH` is not set correctly, causing the simulator to link against the system CUDA libraries instead of the GPGPU-Sim libraries.
+
+**Solution:**
+```bash
+# Set LD_LIBRARY_PATH before running
+export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+
+# Verify it's set correctly
+echo $LD_LIBRARY_PATH
+
+# Check library dependencies
+ldd ./bin/release/accel-sim.out | grep libcudart
+# Should show: libcudart.so => /path/to/gpgpu-sim/lib/.../libcudart.so
+```
+
+**Issue 2: Configuration File Parse Error**
+
+```
+GPGPU-Sim ** ERROR: Unknown Option: '//'
+GPGPU-Sim ** ERROR: Unknown Option: '//21*1'
+```
+
+**Cause:** Configuration files (especially interconnect config files) may contain C++-style comments (`//`) that are not properly handled by the parser.
+
+**Solution:**
+```bash
+# Replace // comments with # comments in config files
+sed -i 's|^//|#|g' ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/config_volta_islip.icnt
+
+# Or edit manually and change:
+# FROM: //21*1 fly with 32 flits per packet
+# TO:   # 21*1 fly with 32 flits per packet
+```
+
+**Issue 3: L2 TLB Not Created (Only L1 TLBs Shown)**
+
+```
+Created TLB L1D_TLB_000 for core 0: 128 entries, 4 KB pages
+Created TLB L1D_TLB_001 for core 1: 128 entries, 4 KB pages
+...
+# Missing: "Created shared L2 TLB" message
+```
+
+**Cause:** The L2 TLB configuration may not be properly initialized or may be set to `none`.
+
+**Solution:**
+```bash
+# Check your config file has L2 TLB configuration
+grep "gpgpu_l2tlb_config" ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config
+
+# Should show something like:
+# -gpgpu_l2tlb_config 1024:4:5:80
+
+# If it shows "none", update it to a valid configuration
+# Edit the config file and change:
+# FROM: -gpgpu_l2tlb_config none
+# TO:   -gpgpu_l2tlb_config 1024:4:5:80
+
+# Rebuild after config changes
+cd /path/to/accel-sim-framework/gpu-simulator
+source setup_environment.sh
+make -j8
+```
+
+**Issue 4: Stale Binary After Code Changes**
+
+**Cause:** After modifying TLB source files, the simulator binary may not be fully rebuilt.
+
+**Solution:**
+```bash
+# Clean and rebuild from scratch
+cd /path/to/accel-sim-framework/gpu-simulator
+source setup_environment.sh
+make clean
+make -j8
+
+# Verify binary timestamp
+ls -lh ./bin/release/accel-sim.out
+```
+
+**Issue 5: Configuration File Not Found**
+
+```
+ERROR: Could not open config file: ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config
+```
+
+**Cause:** Running from wrong directory or incorrect relative paths.
+
+**Solution:**
+```bash
+# Run from gpu-simulator directory
+cd /path/to/accel-sim-framework/gpu-simulator
+
+# Use absolute paths for traces
+./bin/release/accel-sim.out \
+  -trace /absolute/path/to/traces/kernel-1.traceg \
+  -config $(pwd)/gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config
+```
+
+**Issue 6: No TLB Statistics in Output**
+
+**Cause:** TLB may be disabled in configuration (`-gpgpu_dtlb_config none`).
+
+**Solution:**
+```bash
+# Enable TLB in your config file
+-gpgpu_dtlb_config 128:4:1:80    # Enable L1 TLB
+-gpgpu_l2tlb_config 1024:4:5:80  # Enable L2 TLB (optional)
+
+# Rebuild and re-run
+```
+
+#### Complete Working Example
+
+Here's a complete end-to-end example that includes all necessary steps:
+
+```bash
+# 1. Navigate to simulator directory
+cd /path/to/accel-sim-framework/gpu-simulator
+
+# 2. Build the simulator
+source setup_environment.sh
+make clean
+make -j8
+
+# 3. Verify config file has TLB enabled
+grep "gpgpu_.*tlb_config" gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config
+# Should show:
+# -gpgpu_dtlb_config 128:4:1:80
+# -gpgpu_l2tlb_config 1024:4:5:80
+
+# 4. Fix interconnect config file comments (if needed)
+sed -i 's|^//|#|g' gpgpu-sim/configs/tested-cfgs/SM7_QV100/config_volta_islip.icnt
+
+# 5. Set LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(pwd)/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+
+# 6. Run simulation with TLB enabled
+./bin/release/accel-sim.out \
+  -trace ../hw_run/rodinia_2.0-ft/9.1/bfs-rodinia-2.0-ft/__data_graph4096_txt___data_graph4096_result_txt/traces/kernel-1.traceg \
+  -config gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config \
+  > simulation_output.log 2>&1
+
+# 7. Verify TLB initialization
+grep "Created.*TLB" simulation_output.log | head -5
+# Expected output:
+# Created TLB L1D_TLB_000 for core 0: 128 entries, 4 KB pages
+# Created TLB L1D_TLB_001 for core 1: 128 entries, 4 KB pages
+# ...
+# Created shared L2 TLB: 1024 entries, 4 KB pages
+
+# 8. Check TLB statistics after simulation completes
+grep -A10 "L1 Data TLB Statistics" simulation_output.log
+
+# 9. Verify L2 TLB is serving misses
+grep "L2 Hits:" simulation_output.log
+# Expected: L2 Hits should be > 0 if L2 TLB is configured and working
+```
+
+**Using with Job Launcher:**
+
+The recommended way to run simulations is using the job launcher framework, which handles environment setup automatically:
+
+```bash
+# Run from accel-sim-framework root directory
+cd /path/to/accel-sim-framework
+
+# Run with job launcher (handles LD_LIBRARY_PATH automatically)
+./util/job_launching/run_simulations.py \
+  -B rodinia_2.0-ft \
+  -C QV100-SASS \
+  -T ./hw_run/traces/device-0/9.1/ \
+  -N my-tlb-test
+
+# Monitor progress
+./util/job_launching/monitor_func_test.py -v -N my-tlb-test
+
+# Collect statistics including TLB metrics
+./util/job_launching/get_stats.py -N my-tlb-test | tee stats.csv
+```
+
+**Note:** The job launcher scripts in `./util/job_launching/` automatically set up the environment including `LD_LIBRARY_PATH`, so you don't need to manually export it when using `run_simulations.py`.
 
 ### Accel-Sim Correlator
 A tool that matches, plots and correlates statistics from the performance model with real hardware statistics generated by profiling tools. To use the correlator, you must first generate hardware output and simulation statistics. To generate output from the GPU, use the scripts in [./util/hw_stats](./util/hw_stats).

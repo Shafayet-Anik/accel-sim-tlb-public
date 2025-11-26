@@ -511,6 +511,18 @@ void trace_gpgpu_sim::createSIMTCluster() {
     m_cluster[i] =
         new trace_simt_core_cluster(this, i, m_shader_config, m_memory_config,
                                     m_shader_stats, m_memory_stats);
+
+  // Create shared L2 TLB if configured
+  if (!m_shader_config->m_L2_TLB_config.disabled()) {
+    char TLB_name[64];
+    snprintf(TLB_name, sizeof(TLB_name), "L2_TLB_SHARED");
+    // Use core_id = 0 for shared L2 TLB (not per-core)
+    m_L2_TLB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_config, 0,
+                                 m_shader_stats);
+    printf("Created shared L2 TLB: %u entries, %u KB pages\n",
+           m_shader_config->m_L2_TLB_config.get_num_entries(),
+           m_shader_config->m_L2_TLB_config.get_page_size_KB());
+  }
 }
 
 void trace_simt_core_cluster::create_shader_core_ctx() {
