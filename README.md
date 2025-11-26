@@ -223,65 +223,196 @@ Add the following options to your `gpgpusim.config` file:
 -gpgpu_l2tlb_config <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
 ```
 
+**Multi-Level Page Walk (x86-64 4-Level, Optional):**
+```bash
+-gpgpu_page_walk_config <num_levels>:<L0_latency>:<L1_latency>:<L2_latency>:<L3_latency>:<pwc_enabled>:<pwc_size>
+```
+
 **Parameters:**
 - `entries`: Number of TLB entries (e.g., 32, 64, 128, 256 for L1; 512, 1024, 2048 for L2)
 - `page_size_KB`: Page size in kilobytes (typically 4, 64, or 2048)
 - `lookup_latency`: TLB lookup latency in cycles (typically 1-3 for L1, 3-10 for L2)
-- `miss_penalty`: Page table walk latency in cycles (typically 50-150)
+- `miss_penalty`: Page table walk latency in cycles (typically 50-150) - **only used if multi-level page walk is disabled**
+- `num_levels`: Number of page table levels (typically 4 for x86-64)
+- `L0_latency`, `L1_latency`, `L2_latency`, `L3_latency`: Latency for each page table level (PML4, PDPT, PD, PT)
+- `pwc_enabled`: Enable Page Walk Cache (0=disabled, 1=enabled)
+- `pwc_size`: Number of Page Walk Cache entries (typically 32-128)
 
 **Example Configurations:**
 
 ```bash
-# High-end GPU (Volta V100) with L2 TLB
+# High-end GPU (Volta V100) with L2 TLB and realistic page walk
 -gpgpu_dtlb_config 128:4:1:80
 -gpgpu_l2tlb_config 1024:4:5:80
+-gpgpu_page_walk_config 4:20:20:20:20:1:32
 
-# Mid-range GPU (Turing RTX 2060) with L2 TLB
+# Mid-range GPU (Turing RTX 2060) with L2 TLB and realistic page walk
 -gpgpu_dtlb_config 64:4:2:100
 -gpgpu_l2tlb_config 512:4:6:100
+-gpgpu_page_walk_config 4:25:25:25:25:1:32
 
-# L1 TLB only (no L2)
+# L1 TLB only with simple page walk (no L2, no multi-level)
 -gpgpu_dtlb_config 128:4:1:80
 -gpgpu_l2tlb_config none
+-gpgpu_page_walk_config none
+
+# Realistic page walk without Page Walk Cache
+-gpgpu_dtlb_config 128:4:1:80
+-gpgpu_l2tlb_config 1024:4:5:80
+-gpgpu_page_walk_config 4:20:20:20:20:0:0
 
 # Disable all TLBs (baseline comparison)
 -gpgpu_dtlb_config none
 -gpgpu_l2tlb_config none
+-gpgpu_page_walk_config none
 ```
 
 **Recommended Settings by Architecture:**
 
-| Architecture | L1 Configuration | L2 Configuration | Description |
-|--------------|------------------|------------------|-------------|
-| Volta (V100) | `128:4:1:80` | `1024:4:5:80` | 128 L1 entries/core, 1024 L2 entries shared |
-| Turing (RTX) | `64:4:2:100` | `512:4:6:100` | 64 L1 entries/core, 512 L2 entries shared |
-| Ampere (A100) | `256:4:1:60` | `2048:4:4:60` | 256 L1 entries/core, 2048 L2 entries shared |
+| Architecture | L1 Configuration | L2 Configuration | Page Walk Configuration | Description |
+|--------------|------------------|------------------|------------------------|-------------|
+| Volta (V100) | `128:4:1:80` | `1024:4:5:80` | `4:20:20:20:20:1:32` | 128 L1 entries/core, 1024 L2 shared, x86-64 4-level PW |
+| Turing (RTX) | `64:4:2:100` | `512:4:6:100` | `4:25:25:25:25:1:32` | 64 L1 entries/core, 512 L2 shared, x86-64 4-level PW |
+| Ampere (A100) | `256:4:1:60` | `2048:4:4:60` | `4:15:15:15:15:1:64` | 256 L1 entries/core, 2048 L2 shared, x86-64 4-level PW |
+
+#### Multi-Level Page Walk
+
+The simulator now supports realistic x86-64 4-level page table walks, replacing the simplified single-latency page walk model:
+
+**Page Table Hierarchy (x86-64):**
+- **Level 0 (PML4)**: Page Map Level 4 - Top-level page table
+- **Level 1 (PDPT)**: Page Directory Pointer Table
+- **Level 2 (PD)**: Page Directory
+- **Level 3 (PT)**: Page Table - Final level containing page frame numbers
+
+**Page Walk Cache (PWC):**
+- Caches intermediate page table entries to accelerate repeated page walks
+- Reduces the number of page table levels that need to be accessed on subsequent misses to the same region
+- Configurable size (typically 32-128 entries)
+- Uses LRU replacement policy
+
+**When to Use Multi-Level Page Walk:**
+- For realistic memory system modeling with accurate page walk latencies
+- When studying the impact of page table walks on GPU performance
+- For workloads with large working sets that cause frequent TLB misses
+- To evaluate the benefit of Page Walk Caches
+
+**Note:** When multi-level page walk is enabled, the `miss_penalty` parameter in TLB configuration is ignored. The total page walk latency is calculated as the sum of latencies for all levels that need to be accessed (accounting for PWC hits).
+
+**Page Walk Flow:**
+
+```
+TLB Miss → Check L2 TLB → L2 Miss → Initiate Multi-Level Page Walk
+
+Example Page Walk with PWC:
+  Level 0 (PML4): Check PWC → PWC miss → Access PT (20 cycles)
+  Level 1 (PDPT): Check PWC → PWC hit  → Skip (0 cycles)
+  Level 2 (PD):   (skipped due to PWC hit)
+  Level 3 (PT):   Check PWC → PWC miss → Access PT (20 cycles)
+
+Total latency: 40 cycles (vs 80 cycles for full walk without PWC)
+```
+
+**PWC Behavior:**
+
+The Page Walk Cache accelerates page walks by caching intermediate page table entries:
+
+1. **On TLB Miss**: Start page walk at Level 0 (PML4)
+2. **For Each Level**:
+   - Check if this level's entry is in PWC
+   - **PWC Hit**: Skip to next level with reduced latency
+   - **PWC Miss**: Access page table level, add latency
+3. **On Completion**: Fill PWC with accessed levels
+
+**Performance Impact:**
+
+The multi-level page walk more accurately models real hardware behavior:
+
+- **Without PWC**: 4 levels × 20 cycles = 80 cycles per page walk
+- **With PWC (20% hit rate)**: Average ~64 cycles per page walk
+- **Accuracy**: Matches real x86-64 page walk behavior
+
+**Future Enhancements:**
+
+Potential improvements for future development:
+1. Support for huge pages (2MB, 1GB)
+2. Page table level caching in L1/L2 data cache
+3. Speculative page walks
+4. TLB prefetching
+5. Variable latencies per level based on memory hierarchy
+6. Support for other page table formats (ARM, RISC-V)
+
+**Implementation Details:**
+
+Modified files for multi-level page walk support:
+- **gpu-tlb.h**: Added `page_walk_config` class, `pwc_entry` structure, enhanced `page_walk_tracker`
+- **gpu-tlb.cc**: Implemented multi-level walk logic, PWC lookup/fill, statistics tracking
+- **shader.h/cc**: Added page walk configuration and initialization
+- **gpu-sim.cc**: Registered configuration option, set up L2 TLB page walk config
+- **trace_driven.cc**: Set up page walk config for trace-driven mode
+- **gpgpusim.config**: Default page walk configuration
+
+**Backward Compatibility:**
+
+- When `page_walk_config` is set to `none`, the system uses the legacy single-latency page walk
+- The `miss_penalty` parameter in TLB config is used only when multi-level page walk is disabled
+- Existing configurations without `-gpgpu_page_walk_config` continue to work unchanged
 
 #### TLB Statistics Output
 
 After each kernel execution, the simulator prints TLB statistics:
 
 ```
-============= L1 Data TLB Statistics =============
-gpgpu_n_tlb_accesses = 590901
-gpgpu_n_tlb_hits = 242993
-gpgpu_n_tlb_misses = 347908
-gpgpu_n_tlb_hit_rate = 0.4112
-gpgpu_n_tlb_miss_rate = 0.5888
-gpgpu_n_tlb_stall_cycles = 347908
-==================================================
+============= L1 Data TLB Statistics (Core 0) =============
+Total Accesses:  590901
+Total Hits:      242993
+Total Misses:    347908
+L2 Hits:         312155  (89.7% of L1 misses served by L2)
+Hit Rate:        0.4112 (41.12%)
+Miss Rate:       0.5888 (58.88%)
+L2 Hit Rate:     0.8972 (89.72%) [of L1 misses]
+
+--- Multi-Level Page Walk Statistics ---
+Page Table Levels: 4
+Level Latencies:   [20, 20, 20, 20] cycles
+Total PW Latency:  80 cycles
+
+Page Table Level Accesses:
+  Level 0 (PML4): 35753
+  Level 1 (PDPT): 35753
+  Level 2 (PD):   28602
+  Level 3 (PT):   28602
+
+Page Walk Cache (PWC) Statistics:
+  PWC Size:   32 entries
+  PWC Hits:   7151
+  PWC Misses: 28602
+  PWC Hit Rate: 0.2000 (20.00%)
+
+Occupancy: 128 / 128 (100.00%)
+===========================================================
 ```
 
 **Statistics Descriptions:**
 
 | Statistic | Description |
 |-----------|-------------|
-| `gpgpu_n_tlb_accesses` | Total number of TLB lookups performed |
-| `gpgpu_n_tlb_hits` | Number of successful TLB translations (no page walk) |
-| `gpgpu_n_tlb_misses` | Number of TLB misses requiring page table walk |
-| `gpgpu_n_tlb_hit_rate` | Ratio of hits to total accesses (higher is better) |
-| `gpgpu_n_tlb_miss_rate` | Ratio of misses to total accesses (lower is better) |
-| `gpgpu_n_tlb_stall_cycles` | Total cycles stalled waiting for page walks |
+| `Total Accesses` | Total number of TLB lookups performed |
+| `Total Hits` | Number of successful TLB translations (no page walk) |
+| `Total Misses` | Number of L1 TLB misses (may be served by L2 or page walk) |
+| `L2 Hits` | Number of L1 misses served by L2 TLB (avoiding page walk) |
+| `Hit Rate` | Ratio of hits to total accesses (higher is better) |
+| `Miss Rate` | Ratio of misses to total accesses (lower is better) |
+| `L2 Hit Rate` | Percentage of L1 misses served by L2 (higher = fewer page walks) |
+| `Page Table Levels` | Number of levels in the page table hierarchy |
+| `Level Latencies` | Latency in cycles for each page table level access |
+| `Total PW Latency` | Total latency for a full page walk (sum of all levels) |
+| `Level X Accesses` | Number of accesses to each page table level |
+| `PWC Size` | Number of entries in the Page Walk Cache |
+| `PWC Hits` | Page Walk Cache hits (skipped page table levels) |
+| `PWC Misses` | Page Walk Cache misses (full level access required) |
+| `PWC Hit Rate` | Effectiveness of Page Walk Cache in reducing PT accesses |
+| `Occupancy` | Number of valid TLB entries / Total TLB capacity |
 
 **Expected TLB Hit Rates:**
 

@@ -519,6 +519,10 @@ void trace_gpgpu_sim::createSIMTCluster() {
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_config, 0,
                                  m_shader_stats);
+    // Set page walk configuration if enabled
+    if (m_shader_config->m_page_walk_config.is_enabled()) {
+      m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    }
     printf("Created shared L2 TLB: %u entries, %u KB pages\n",
            m_shader_config->m_L2_TLB_config.get_num_entries(),
            m_shader_config->m_L2_TLB_config.get_page_size_KB());
