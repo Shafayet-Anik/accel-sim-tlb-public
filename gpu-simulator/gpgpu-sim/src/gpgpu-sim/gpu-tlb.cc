@@ -1,0 +1,700 @@
+// Copyright (c) 2025, Accel-Sim Project
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice,
+// this
+//    list of conditions and the following disclaimer;
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution;
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#include "gpu-tlb.h"
+#include <assert.h>
+#include <string.h>
+#include "shader.h"
+
+// Helper function to convert status to string
+const char *tlb_request_status_str(enum tlb_request_status status) {
+  static const char *tlb_request_status_str[] = {
+      "TLB_HIT", "TLB_MISS", "TLB_MISS_PENDING", "TLB_RESERVATION_FAIL"};
+
+  assert(status < NUM_TLB_REQUEST_STATUS);
+  return tlb_request_status_str[status];
+}
+
+// ============================================================================
+// tlb_config implementation
+// ============================================================================
+
+void tlb_config::init(char *config) {
+  if (config == NULL || !strcmp(config, "none")) {
+    m_disabled = true;
+    return;
+  }
+
+  m_config_string = config;
+
+  // Parse configuration string
+  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
+  // Example: "64:4:1:100"
+  int ntok = sscanf(config, "%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
+                    &m_lookup_latency, &m_miss_penalty);
+
+  if (ntok != 4) {
+    fprintf(stderr,
+            "Error: Invalid TLB configuration string '%s'\n"
+            "Expected format: "
+            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>\n"
+            "Example: 64:4:1:100\n",
+            config);
+    exit_parse_error();
+  }
+
+  // Validate parameters
+  if (m_num_entries == 0) {
+    fprintf(stderr, "Error: TLB number of entries must be > 0\n");
+    exit_parse_error();
+  }
+
+  if (m_page_size_KB == 0) {
+    fprintf(stderr, "Error: TLB page size must be > 0 KB\n");
+    exit_parse_error();
+  }
+
+  // Calculate page size in bytes
+  m_page_size_bytes = m_page_size_KB * 1024;
+
+  // Default to LRU replacement
+  m_replacement_policy = TLB_LRU;
+
+  m_valid = true;
+  m_disabled = false;  // Explicitly mark as enabled
+
+  // Print configuration
+  printf("TLB Config: %u entries, %u KB pages (%u bytes), %u cycle lookup, "
+         "%u cycle miss penalty\n",
+         m_num_entries, m_page_size_KB, m_page_size_bytes, m_lookup_latency,
+         m_miss_penalty);
+}
+
+void tlb_config::exit_parse_error() {
+  fprintf(stderr, "TLB configuration parse error\n");
+  exit(1);
+}
+
+// ============================================================================
+// page_walk_config implementation
+// ============================================================================
+
+void page_walk_config::init(const char *config_str) {
+  if (config_str == NULL || !strcmp(config_str, "none")) {
+    m_enabled = false;
+    return;
+  }
+
+  // Parse configuration string
+  // Format: <num_levels>:<L0_latency>:<L1_latency>:<L2_latency>:<L3_latency>:<pwc_enabled>:<pwc_size>
+  // Example: "4:20:20:20:20:1:32"
+  unsigned pwc_enabled_int = 0;
+  int ntok = sscanf(config_str, "%u:%u:%u:%u:%u:%u:%u", &m_num_levels,
+                    &m_level_latency[0], &m_level_latency[1],
+                    &m_level_latency[2], &m_level_latency[3], &pwc_enabled_int,
+                    &m_pwc_size);
+
+  if (ntok != 7) {
+    fprintf(stderr,
+            "Error: Invalid page walk configuration string '%s'\n"
+            "Expected format: "
+            "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_"
+            "size>\n"
+            "Example: 4:20:20:20:20:1:32\n",
+            config_str);
+    exit(1);
+  }
+
+  // Validate parameters
+  if (m_num_levels == 0 || m_num_levels > 4) {
+    fprintf(stderr, "Error: Number of page table levels must be 1-4\n");
+    exit(1);
+  }
+
+  m_pwc_enabled = (pwc_enabled_int != 0);
+  m_enabled = true;
+
+  printf(
+      "Page Walk Config: %u levels, latencies [%u, %u, %u, %u], PWC %s (%u "
+      "entries)\n",
+      m_num_levels, m_level_latency[0], m_level_latency[1], m_level_latency[2],
+      m_level_latency[3], m_pwc_enabled ? "enabled" : "disabled", m_pwc_size);
+}
+
+// ============================================================================
+// page_walk_tracker implementation
+// ============================================================================
+
+void page_walk_tracker::init(const page_walk_config &config) {
+  m_pwc_enabled = config.is_pwc_enabled();
+  m_pwc_size = config.get_pwc_size();
+
+  if (m_pwc_enabled) {
+    m_pwc_entries.resize(m_pwc_size);
+    for (unsigned i = 0; i < m_pwc_size; i++) {
+      m_pwc_entries[i].m_valid = false;
+    }
+  }
+
+  // Initialize statistics
+  m_pwc_hits = 0;
+  m_pwc_misses = 0;
+  for (unsigned i = 0; i < 4; i++) {
+    m_level_accesses[i] = 0;
+  }
+}
+
+void page_walk_tracker::initiate_walk(new_addr_type vpn, mem_fetch *mf,
+                                      unsigned long long start_cycle,
+                                      unsigned latency) {
+  assert(m_pending_walks.find(vpn) == m_pending_walks.end());
+
+  pending_walk pw;
+  pw.vpn = vpn;
+  pw.start_cycle = start_cycle;
+  pw.completion_cycle = start_cycle + latency;
+  pw.waiting_requests.push_back(mf);
+  pw.is_multilevel = false;  // Single-level walk
+
+  m_pending_walks[vpn] = pw;
+}
+
+void page_walk_tracker::add_pending_request(new_addr_type vpn, mem_fetch *mf) {
+  assert(m_pending_walks.find(vpn) != m_pending_walks.end());
+  m_pending_walks[vpn].waiting_requests.push_back(mf);
+}
+
+void page_walk_tracker::initiate_multilevel_walk(
+    new_addr_type vpn, mem_fetch *mf, unsigned long long start_cycle,
+    const page_walk_config &config) {
+  assert(m_pending_walks.find(vpn) == m_pending_walks.end());
+
+  pending_walk pw;
+  pw.vpn = vpn;
+  pw.start_cycle = start_cycle;
+  pw.waiting_requests.push_back(mf);
+  pw.is_multilevel = true;
+
+  // Initialize multi-level walk state
+  pw.current_level = 0;
+  pw.total_levels = config.get_num_levels();
+  pw.levels_remaining = config.get_num_levels();
+
+  // Copy latencies for each level
+  for (unsigned i = 0; i < 4; i++) {
+    pw.level_latency[i] = config.get_level_latency(i);
+  }
+
+  // Start with first level (PML4 for x86-64)
+  // Check PWC for first level
+  bool pwc_hit = false;
+  if (m_pwc_enabled) {
+    pwc_hit = pwc_lookup(vpn, 0);
+  }
+
+  if (pwc_hit) {
+    // PWC hit for this level - skip it
+    pw.current_level = 1;
+    pw.levels_remaining--;
+    pw.completion_cycle = start_cycle + pw.level_latency[0];
+  } else {
+    // PWC miss - need to access this level
+    pw.completion_cycle = start_cycle + pw.level_latency[0];
+    m_level_accesses[0]++;
+  }
+
+  m_pending_walks[vpn] = pw;
+}
+
+bool page_walk_tracker::pwc_lookup(new_addr_type vpn, unsigned level) {
+  if (!m_pwc_enabled) return false;
+
+  // Search PWC for this VPN and level
+  for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
+    if (m_pwc_entries[i].m_valid && m_pwc_entries[i].m_vpn == vpn &&
+        m_pwc_entries[i].m_level == level) {
+      m_pwc_hits++;
+      return true;
+    }
+  }
+
+  m_pwc_misses++;
+  return false;
+}
+
+void page_walk_tracker::pwc_fill(new_addr_type vpn, unsigned level,
+                                 new_addr_type pte_addr,
+                                 unsigned long long cycle) {
+  if (!m_pwc_enabled) return;
+
+  // Find LRU entry to evict
+  unsigned lru_idx = 0;
+  unsigned long long oldest_time = m_pwc_entries[0].m_last_access;
+  bool found_invalid = false;
+
+  for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
+    if (!m_pwc_entries[i].m_valid) {
+      lru_idx = i;
+      found_invalid = true;
+      break;
+    }
+    if (m_pwc_entries[i].m_last_access < oldest_time) {
+      oldest_time = m_pwc_entries[i].m_last_access;
+      lru_idx = i;
+    }
+  }
+
+  // Fill entry
+  m_pwc_entries[lru_idx].m_valid = true;
+  m_pwc_entries[lru_idx].m_vpn = vpn;
+  m_pwc_entries[lru_idx].m_level = level;
+  m_pwc_entries[lru_idx].m_pte_addr = pte_addr;
+  m_pwc_entries[lru_idx].m_last_access = cycle;
+}
+
+std::list<new_addr_type> page_walk_tracker::cycle(
+    unsigned long long current_cycle) {
+  std::list<new_addr_type> completed_vpns;
+
+  for (auto it = m_pending_walks.begin(); it != m_pending_walks.end();) {
+    pending_walk &pw = it->second;
+
+    if (pw.is_multilevel) {
+      // Multi-level page walk processing
+      if (pw.completion_cycle <= current_cycle && pw.levels_remaining > 0) {
+        // Current level completed
+        pw.levels_remaining--;
+
+        if (pw.levels_remaining > 0) {
+          // Move to next level
+          pw.current_level++;
+          unsigned next_level = pw.current_level;
+
+          // Check PWC for next level
+          bool pwc_hit = false;
+          if (m_pwc_enabled) {
+            pwc_hit = pwc_lookup(pw.vpn, next_level);
+          }
+
+          if (pwc_hit) {
+            // PWC hit - skip this level, move to next
+            pw.levels_remaining--;
+            pw.current_level++;
+            pw.completion_cycle = current_cycle + pw.level_latency[next_level];
+
+            // Fill PWC for levels we accessed
+            if (m_pwc_enabled && next_level > 0) {
+              pwc_fill(pw.vpn, next_level - 1, 0, current_cycle);
+            }
+          } else {
+            // PWC miss - access this level
+            pw.completion_cycle = current_cycle + pw.level_latency[next_level];
+            m_level_accesses[next_level]++;
+          }
+
+          ++it;
+        } else {
+          // All levels completed - page walk done
+          completed_vpns.push_back(pw.vpn);
+
+          // Fill PWC for final level
+          if (m_pwc_enabled && pw.current_level < 4) {
+            pwc_fill(pw.vpn, pw.current_level, 0, current_cycle);
+          }
+
+          it = m_pending_walks.erase(it);
+        }
+      } else {
+        ++it;
+      }
+    } else {
+      // Single-level page walk (legacy)
+      if (pw.completion_cycle <= current_cycle) {
+        // Page walk completed
+        completed_vpns.push_back(pw.vpn);
+        it = m_pending_walks.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  return completed_vpns;
+}
+
+std::list<mem_fetch *> page_walk_tracker::get_waiting_requests(
+    new_addr_type vpn) {
+  // Note: This should be called after the walk is completed and removed
+  // from m_pending_walks, so we return an empty list
+  // The actual requests are retrieved before erasing in cycle()
+  std::list<mem_fetch *> empty_list;
+  return empty_list;
+}
+
+// ============================================================================
+// tlb_tag_array implementation
+// ============================================================================
+
+tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
+                             unsigned core_id, shader_core_stats *stats)
+    : m_name(name), m_config(config), m_core_id(core_id), m_stats(stats) {
+  // Initialize TLB entries
+  m_entries.resize(m_config.get_num_entries());
+  for (unsigned i = 0; i < m_config.get_num_entries(); i++) {
+    m_entries[i].m_valid = false;
+  }
+
+  // Initialize L2 TLB pointer
+  m_l2_tlb = NULL;
+
+  // Initialize statistics
+  m_access_count = 0;
+  m_hit_count = 0;
+  m_miss_count = 0;
+  m_stall_count = 0;
+  m_l2_hit_count = 0;
+  m_current_cycle = 0;
+  m_lookup_latency_remaining = 0;
+
+  printf("Created TLB %s for core %u: %u entries, %u KB pages\n", m_name,
+         m_core_id, m_config.get_num_entries(), m_config.get_page_size_KB());
+}
+
+void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
+  m_page_walk_config = pw_config;
+
+  // Initialize page walk tracker if multi-level is enabled
+  if (m_page_walk_config.is_enabled()) {
+    m_page_walk_tracker.init(m_page_walk_config);
+  }
+}
+
+tlb_tag_array::~tlb_tag_array() {
+  // Cleanup if needed
+}
+
+enum tlb_request_status tlb_tag_array::probe(new_addr_type vaddr) const {
+  new_addr_type vpn = get_vpn(vaddr);
+
+  // Check if VPN is in TLB
+  int entry_idx = find_entry(vpn);
+
+  if (entry_idx >= 0) {
+    return TLB_HIT;
+  }
+
+  // Check if page walk is pending for this VPN
+  if (m_page_walk_tracker.is_walk_pending(vpn)) {
+    return TLB_MISS_PENDING;
+  }
+
+  return TLB_MISS;
+}
+
+enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
+                                               mem_fetch *mf,
+                                               unsigned long long cycle) {
+  m_current_cycle = cycle;
+  new_addr_type vpn = get_vpn(vaddr);
+
+  // Update access count
+  m_access_count++;
+
+  // Check if VPN is in TLB
+  int entry_idx = find_entry(vpn);
+
+  if (entry_idx >= 0) {
+    // TLB HIT
+    m_entries[entry_idx].m_last_access_time = cycle;
+    m_hit_count++;
+    update_stats(true, false, false);
+    return TLB_HIT;
+  }
+
+  // TLB MISS - check L2 TLB if available
+  if (m_l2_tlb != NULL) {
+    // Check L2 TLB
+    enum tlb_request_status l2_status = m_l2_tlb->probe(vaddr);
+
+    if (l2_status == TLB_HIT) {
+      // L2 TLB hit - get translation and fill L1
+      new_addr_type ppn =
+          m_l2_tlb->translate(vaddr) / m_config.get_page_size_bytes();
+      fill_from_l2(vpn, ppn, cycle);
+      m_l2_hit_count++;
+
+      // Update L2 TLB access time
+      m_l2_tlb->access(vaddr, mf, cycle);
+
+      // Return hit since we got the translation
+      m_hit_count++;
+      update_stats(true, false, false);
+      return TLB_HIT;
+    }
+  }
+
+  // L1 and L2 miss - check if page walk is already pending
+  if (m_page_walk_tracker.is_walk_pending(vpn)) {
+    // Add this request to the pending walk
+    m_page_walk_tracker.add_pending_request(vpn, mf);
+    m_stall_count++;
+    update_stats(false, false, true);
+    return TLB_MISS_PENDING;
+  }
+
+  // New TLB MISS - initiate page walk
+  m_miss_count++;
+
+  // Use multi-level page walk if configured, otherwise use simple walk
+  if (m_page_walk_config.is_enabled()) {
+    m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
+                                                  m_page_walk_config);
+  } else {
+    m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
+                                       m_config.get_miss_penalty());
+  }
+
+  update_stats(false, true, false);
+  return TLB_MISS;
+}
+
+new_addr_type tlb_tag_array::translate(new_addr_type vaddr) const {
+  new_addr_type vpn = get_vpn(vaddr);
+  new_addr_type offset = get_page_offset(vaddr);
+
+  // Find entry in TLB
+  int entry_idx = find_entry(vpn);
+
+  if (entry_idx >= 0) {
+    // Get physical page number from TLB
+    new_addr_type ppn = m_entries[entry_idx].m_ppn;
+    // Combine PPN with offset to get physical address
+    return (ppn * m_config.get_page_size_bytes()) + offset;
+  }
+
+  // Should not happen - translate should only be called after TLB hit
+  fprintf(stderr,
+          "ERROR: TLB translate called for VPN 0x%llx not in TLB (core %u)\n",
+          (unsigned long long)vpn, m_core_id);
+  assert(0);
+  return vaddr;
+}
+
+void tlb_tag_array::fill(new_addr_type vpn, new_addr_type ppn,
+                         unsigned long long cycle) {
+  // Check if entry already exists (shouldn't happen)
+  int entry_idx = find_entry(vpn);
+  if (entry_idx >= 0) {
+    // Update existing entry
+    m_entries[entry_idx].m_ppn = ppn;
+    m_entries[entry_idx].m_last_access_time = cycle;
+    return;
+  }
+
+  // Allocate new entry
+  allocate_entry(vpn, ppn, cycle);
+}
+
+void tlb_tag_array::fill_from_l2(new_addr_type vpn, new_addr_type ppn,
+                                 unsigned long long cycle) {
+  // Fill L1 TLB from L2 (no page walk needed)
+  // This is called when L1 misses but L2 hits
+  allocate_entry(vpn, ppn, cycle);
+}
+
+void tlb_tag_array::cycle(unsigned long long current_cycle) {
+  m_current_cycle = current_cycle;
+
+  // Process page walks
+  std::list<new_addr_type> completed_vpns =
+      m_page_walk_tracker.cycle(current_cycle);
+
+  // Fill TLB for completed page walks
+  for (auto vpn : completed_vpns) {
+    // Simulate translation (identity mapping for now)
+    new_addr_type ppn = simulate_translation(vpn);
+
+    // Fill this TLB entry
+    fill(vpn, ppn, current_cycle);
+
+    // If this is an L1 TLB and L2 exists, also fill L2
+    if (m_l2_tlb != NULL) {
+      m_l2_tlb->fill(vpn, ppn, current_cycle);
+    }
+
+    // Note: The waiting mem_fetch requests are handled by the caller
+    // (ldst_unit), which will retry the TLB access next cycle
+  }
+}
+
+void tlb_tag_array::print(FILE *fp) const {
+  fprintf(fp, "\n============= %s Statistics (Core %u) =============\n", m_name,
+          m_core_id);
+  fprintf(fp, "Total Accesses:  %llu\n", m_access_count);
+  fprintf(fp, "Total Hits:      %llu\n", m_hit_count);
+  fprintf(fp, "Total Misses:    %llu\n", m_miss_count);
+  fprintf(fp, "Total Stalls:    %llu\n", m_stall_count);
+
+  if (m_l2_tlb != NULL) {
+    fprintf(fp, "L2 Hits:         %llu\n", m_l2_hit_count);
+  }
+
+  if (m_access_count > 0) {
+    float hit_rate = (float)m_hit_count / (float)m_access_count;
+    float miss_rate = (float)m_miss_count / (float)m_access_count;
+    fprintf(fp, "Hit Rate:        %.4f (%.2f%%)\n", hit_rate,
+            hit_rate * 100.0f);
+    fprintf(fp, "Miss Rate:       %.4f (%.2f%%)\n", miss_rate,
+            miss_rate * 100.0f);
+
+    if (m_l2_tlb != NULL && m_miss_count > 0) {
+      float l2_hit_rate = (float)m_l2_hit_count / (float)m_miss_count;
+      fprintf(fp, "L2 Hit Rate:     %.4f (%.2f%%) [of L1 misses]\n",
+              l2_hit_rate, l2_hit_rate * 100.0f);
+    }
+  }
+
+  fprintf(fp, "Num Entries:     %u\n", m_config.get_num_entries());
+  fprintf(fp, "Page Size:       %u KB (%u bytes)\n",
+          m_config.get_page_size_KB(), m_config.get_page_size_bytes());
+  fprintf(fp, "Lookup Latency:  %u cycles\n", m_config.get_lookup_latency());
+  fprintf(fp, "Miss Penalty:    %u cycles\n", m_config.get_miss_penalty());
+
+  // Print multi-level page walk statistics if enabled
+  if (m_page_walk_config.is_enabled()) {
+    fprintf(fp, "\n--- Multi-Level Page Walk Statistics ---\n");
+    fprintf(fp, "Page Table Levels: %u\n", m_page_walk_config.get_num_levels());
+    fprintf(fp, "Level Latencies:   [");
+    for (unsigned i = 0; i < m_page_walk_config.get_num_levels(); i++) {
+      fprintf(fp, "%u", m_page_walk_config.get_level_latency(i));
+      if (i < m_page_walk_config.get_num_levels() - 1) fprintf(fp, ", ");
+    }
+    fprintf(fp, "] cycles\n");
+    fprintf(fp, "Total PW Latency:  %u cycles\n",
+            m_page_walk_config.get_total_latency());
+
+    fprintf(fp, "\nPage Table Level Accesses:\n");
+    for (unsigned i = 0; i < m_page_walk_config.get_num_levels(); i++) {
+      const char *level_names[] = {"PML4", "PDPT", "PD", "PT"};
+      fprintf(fp, "  Level %u (%s): %llu\n", i, level_names[i],
+              m_page_walk_tracker.get_level_accesses(i));
+    }
+
+    if (m_page_walk_config.is_pwc_enabled()) {
+      fprintf(fp, "\nPage Walk Cache (PWC) Statistics:\n");
+      fprintf(fp, "  PWC Size:   %u entries\n",
+              m_page_walk_config.get_pwc_size());
+      fprintf(fp, "  PWC Hits:   %llu\n", m_page_walk_tracker.get_pwc_hits());
+      fprintf(fp, "  PWC Misses: %llu\n",
+              m_page_walk_tracker.get_pwc_misses());
+      unsigned long long total_pwc_accesses =
+          m_page_walk_tracker.get_pwc_hits() +
+          m_page_walk_tracker.get_pwc_misses();
+      if (total_pwc_accesses > 0) {
+        float pwc_hit_rate =
+            (float)m_page_walk_tracker.get_pwc_hits() / (float)total_pwc_accesses;
+        fprintf(fp, "  PWC Hit Rate: %.4f (%.2f%%)\n", pwc_hit_rate,
+                pwc_hit_rate * 100.0f);
+      }
+    }
+  }
+
+  // Print occupancy
+  unsigned valid_entries = 0;
+  for (unsigned i = 0; i < m_entries.size(); i++) {
+    if (m_entries[i].m_valid) valid_entries++;
+  }
+  fprintf(fp, "\nOccupancy:       %u / %u (%.2f%%)\n", valid_entries,
+          m_config.get_num_entries(),
+          (float)valid_entries / (float)m_config.get_num_entries() * 100.0f);
+}
+
+bool tlb_tag_array::is_full() const {
+  for (unsigned i = 0; i < m_entries.size(); i++) {
+    if (!m_entries[i].m_valid) return false;
+  }
+  return true;
+}
+
+// ============================================================================
+// Private helper methods
+// ============================================================================
+
+int tlb_tag_array::find_entry(new_addr_type vpn) const {
+  for (unsigned i = 0; i < m_entries.size(); i++) {
+    if (m_entries[i].m_valid && m_entries[i].m_vpn == vpn) {
+      return i;
+    }
+  }
+  return -1;  // Not found
+}
+
+unsigned tlb_tag_array::find_lru_entry() const {
+  assert(m_entries.size() > 0);
+
+  unsigned lru_idx = 0;
+  unsigned long long oldest_time = m_entries[0].m_last_access_time;
+
+  // Find entry with oldest access time
+  for (unsigned i = 1; i < m_entries.size(); i++) {
+    if (!m_entries[i].m_valid) {
+      // Found invalid entry, use it
+      return i;
+    }
+    if (m_entries[i].m_last_access_time < oldest_time) {
+      oldest_time = m_entries[i].m_last_access_time;
+      lru_idx = i;
+    }
+  }
+
+  return lru_idx;
+}
+
+void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
+                                   unsigned long long cycle) {
+  // Find LRU entry
+  unsigned entry_idx = find_lru_entry();
+
+  // Allocate entry
+  m_entries[entry_idx].m_valid = true;
+  m_entries[entry_idx].m_vpn = vpn;
+  m_entries[entry_idx].m_ppn = ppn;
+  m_entries[entry_idx].m_last_access_time = cycle;
+}
+
+void tlb_tag_array::update_stats(bool hit, bool miss, bool stall) {
+  // Update per-shader statistics if stats object exists
+  if (m_stats) {
+    if (m_stats->m_num_tlb_accesses) {
+      m_stats->m_num_tlb_accesses[m_core_id]++;
+    }
+    if (hit && m_stats->m_num_tlb_hits) {
+      m_stats->m_num_tlb_hits[m_core_id]++;
+    }
+    if (!hit && m_stats->m_num_tlb_misses) {
+      m_stats->m_num_tlb_misses[m_core_id]++;
+    }
+  }
+}
