@@ -1409,8 +1409,9 @@ class ldst_unit : public pipelined_simd_unit {
   void get_L1C_sub_stats(struct cache_sub_stats &css) const;
   void get_L1T_sub_stats(struct cache_sub_stats &css) const;
 
-  // TLB accessor
+  // TLB accessors
   tlb_tag_array *get_L1D_TLB() { return m_L1D_TLB; }
+  tlb_tag_array *get_L1D_TLB_2MB() { return m_L1D_TLB_2MB; }
 
  protected:
   ldst_unit(mem_fetch_interface *icnt,
@@ -1456,7 +1457,8 @@ class ldst_unit : public pipelined_simd_unit {
   tex_cache *m_L1T;        // texture cache
   read_only_cache *m_L1C;  // constant cache
   l1_cache *m_L1D;         // data cache
-  tlb_tag_array *m_L1D_TLB;  // data TLB
+  tlb_tag_array *m_L1D_TLB;     // data TLB for 4KB pages
+  tlb_tag_array *m_L1D_TLB_2MB; // data TLB for 2MB huge pages
   std::map<unsigned /*warp_id*/,
            std::map<unsigned /*regnum*/, unsigned /*count*/>>
       m_pending_writes;
@@ -1573,8 +1575,14 @@ class shader_core_config : public core_config {
     if (m_L1D_TLB_config.m_config_string) {
       m_L1D_TLB_config.init(m_L1D_TLB_config.m_config_string);
     }
+    if (m_L1D_TLB_2MB_config.m_config_string) {
+      m_L1D_TLB_2MB_config.init(m_L1D_TLB_2MB_config.m_config_string);
+    }
     if (m_L2_TLB_config.m_config_string) {
       m_L2_TLB_config.init(m_L2_TLB_config.m_config_string);
+    }
+    if (m_L2_TLB_2MB_config.m_config_string) {
+      m_L2_TLB_2MB_config.init(m_L2_TLB_2MB_config.m_config_string);
     }
     if (m_page_walk_config.m_config_string) {
       m_page_walk_config.init(m_page_walk_config.m_config_string);
@@ -1652,8 +1660,10 @@ class shader_core_config : public core_config {
   mutable cache_config m_L1T_config;
   mutable cache_config m_L1C_config;
   mutable l1d_cache_config m_L1D_config;
-  mutable tlb_config m_L1D_TLB_config;
-  mutable tlb_config m_L2_TLB_config;
+  mutable tlb_config m_L1D_TLB_config;       // L1 TLB for 4KB pages
+  mutable tlb_config m_L1D_TLB_2MB_config;   // L1 TLB for 2MB huge pages
+  mutable tlb_config m_L2_TLB_config;        // L2 TLB for 4KB pages
+  mutable tlb_config m_L2_TLB_2MB_config;    // L2 TLB for 2MB huge pages
   mutable page_walk_config m_page_walk_config;
 
   bool gpgpu_dwf_reg_bankconflict;

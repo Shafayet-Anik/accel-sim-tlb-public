@@ -512,10 +512,10 @@ void trace_gpgpu_sim::createSIMTCluster() {
         new trace_simt_core_cluster(this, i, m_shader_config, m_memory_config,
                                     m_shader_stats, m_memory_stats);
 
-  // Create shared L2 TLB if configured
+  // Create shared L2 TLB for 4KB pages if configured
   if (!m_shader_config->m_L2_TLB_config.disabled()) {
     char TLB_name[64];
-    snprintf(TLB_name, sizeof(TLB_name), "L2_TLB_SHARED");
+    snprintf(TLB_name, sizeof(TLB_name), "L2_TLB_4KB_SHARED");
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_config, 0,
                                  m_shader_stats);
@@ -523,9 +523,19 @@ void trace_gpgpu_sim::createSIMTCluster() {
     if (m_shader_config->m_page_walk_config.is_enabled()) {
       m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
     }
-    printf("Created shared L2 TLB: %u entries, %u KB pages\n",
-           m_shader_config->m_L2_TLB_config.get_num_entries(),
-           m_shader_config->m_L2_TLB_config.get_page_size_KB());
+  }
+
+  // Create shared L2 TLB for 2MB huge pages if configured
+  if (!m_shader_config->m_L2_TLB_2MB_config.disabled()) {
+    char TLB_name[64];
+    snprintf(TLB_name, sizeof(TLB_name), "L2_TLB_2MB_SHARED");
+    // Use core_id = 0 for shared L2 TLB (not per-core)
+    m_L2_TLB_2MB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_2MB_config, 0,
+                                     m_shader_stats);
+    // Set page walk configuration if enabled
+    if (m_shader_config->m_page_walk_config.is_enabled()) {
+      m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    }
   }
 }
 

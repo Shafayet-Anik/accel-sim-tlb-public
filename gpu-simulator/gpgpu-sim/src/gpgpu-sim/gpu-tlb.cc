@@ -37,6 +37,55 @@ const char *tlb_request_status_str(enum tlb_request_status status) {
   return tlb_request_status_str[status];
 }
 
+// Helper function to convert page size to string
+const char *page_size_str(page_size_t ps) {
+  switch (ps) {
+    case PAGE_4KB: return "4KB";
+    case PAGE_2MB: return "2MB";
+    case PAGE_1GB: return "1GB";
+    default: return "UNKNOWN";
+  }
+}
+
+// Helper function to get page size information
+page_size_info get_page_size_info(page_size_t ps) {
+  page_size_info info;
+  info.type = ps;
+
+  switch (ps) {
+    case PAGE_4KB:
+      info.size_KB = 4;
+      info.size_bytes = 4096;
+      info.offset_bits = 12;
+      info.offset_mask = 0xFFF;
+      info.name = "4KB";
+      break;
+    case PAGE_2MB:
+      info.size_KB = 2048;
+      info.size_bytes = 2097152;
+      info.offset_bits = 21;
+      info.offset_mask = 0x1FFFFF;
+      info.name = "2MB";
+      break;
+    case PAGE_1GB:
+      info.size_KB = 1048576;
+      info.size_bytes = 1073741824;
+      info.offset_bits = 30;
+      info.offset_mask = 0x3FFFFFFF;
+      info.name = "1GB";
+      break;
+    default:
+      info.size_KB = 4;
+      info.size_bytes = 4096;
+      info.offset_bits = 12;
+      info.offset_mask = 0xFFF;
+      info.name = "UNKNOWN";
+      break;
+  }
+
+  return info;
+}
+
 // ============================================================================
 // tlb_config implementation
 // ============================================================================
@@ -79,6 +128,25 @@ void tlb_config::init(char *config) {
   // Calculate page size in bytes
   m_page_size_bytes = m_page_size_KB * 1024;
 
+  // Determine page size type and calculate offset bits/mask
+  if (m_page_size_KB == 4) {
+    m_page_size_type = PAGE_4KB;
+    m_page_offset_bits = 12;
+    m_page_offset_mask = 0xFFF;
+  } else if (m_page_size_KB == 2048) {  // 2MB = 2048 KB
+    m_page_size_type = PAGE_2MB;
+    m_page_offset_bits = 21;
+    m_page_offset_mask = 0x1FFFFF;
+  } else if (m_page_size_KB == 1048576) {  // 1GB = 1048576 KB
+    m_page_size_type = PAGE_1GB;
+    m_page_offset_bits = 30;
+    m_page_offset_mask = 0x3FFFFFFF;
+  } else {
+    fprintf(stderr, "Error: Unsupported page size %u KB\n", m_page_size_KB);
+    fprintf(stderr, "Supported sizes: 4 KB, 2048 KB (2MB), 1048576 KB (1GB)\n");
+    exit_parse_error();
+  }
+
   // Default to LRU replacement
   m_replacement_policy = TLB_LRU;
 
@@ -86,10 +154,10 @@ void tlb_config::init(char *config) {
   m_disabled = false;  // Explicitly mark as enabled
 
   // Print configuration
-  printf("TLB Config: %u entries, %u KB pages (%u bytes), %u cycle lookup, "
+  printf("TLB Config: %u entries, %s pages (%u bytes), %u cycle lookup, "
          "%u cycle miss penalty\n",
-         m_num_entries, m_page_size_KB, m_page_size_bytes, m_lookup_latency,
-         m_miss_penalty);
+         m_num_entries, page_size_str(m_page_size_type), m_page_size_bytes,
+         m_lookup_latency, m_miss_penalty);
 }
 
 void tlb_config::exit_parse_error() {
@@ -188,7 +256,7 @@ void page_walk_tracker::add_pending_request(new_addr_type vpn, mem_fetch *mf) {
 
 void page_walk_tracker::initiate_multilevel_walk(
     new_addr_type vpn, mem_fetch *mf, unsigned long long start_cycle,
-    const page_walk_config &config) {
+    const page_walk_config &config, page_size_t page_size) {
   assert(m_pending_walks.find(vpn) == m_pending_walks.end());
 
   pending_walk pw;
@@ -196,11 +264,23 @@ void page_walk_tracker::initiate_multilevel_walk(
   pw.start_cycle = start_cycle;
   pw.waiting_requests.push_back(mf);
   pw.is_multilevel = true;
+  pw.page_size = page_size;
 
   // Initialize multi-level walk state
+  // x86-64 page table walk depth depends on page size:
+  //   4KB pages: 4 levels (PML4 → PDPT → PD → PT)
+  //   2MB pages: 3 levels (PML4 → PDPT → PD, stops at PD)
+  //   1GB pages: 2 levels (PML4 → PDPT, stops at PDPT)
+  if (page_size == PAGE_2MB) {
+    pw.total_levels = 3;
+  } else if (page_size == PAGE_1GB) {
+    pw.total_levels = 2;
+  } else {
+    pw.total_levels = 4;  // Default for 4KB pages
+  }
+
   pw.current_level = 0;
-  pw.total_levels = config.get_num_levels();
-  pw.levels_remaining = config.get_num_levels();
+  pw.levels_remaining = pw.total_levels;
 
   // Copy latencies for each level
   for (unsigned i = 0; i < 4; i++) {
@@ -377,9 +457,6 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_l2_hit_count = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
-
-  printf("Created TLB %s for core %u: %u entries, %u KB pages\n", m_name,
-         m_core_id, m_config.get_num_entries(), m_config.get_page_size_KB());
 }
 
 void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
@@ -440,8 +517,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
 
     if (l2_status == TLB_HIT) {
       // L2 TLB hit - get translation and fill L1
-      new_addr_type ppn =
-          m_l2_tlb->translate(vaddr) / m_config.get_page_size_bytes();
+      new_addr_type ppn = m_l2_tlb->get_ppn(vpn);
       fill_from_l2(vpn, ppn, cycle);
       m_l2_hit_count++;
 
@@ -470,7 +546,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   // Use multi-level page walk if configured, otherwise use simple walk
   if (m_page_walk_config.is_enabled()) {
     m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                  m_page_walk_config);
+                                                  m_page_walk_config,
+                                                  m_config.get_page_size_type());
   } else {
     m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
                                        m_config.get_miss_penalty());
@@ -490,8 +567,8 @@ new_addr_type tlb_tag_array::translate(new_addr_type vaddr) const {
   if (entry_idx >= 0) {
     // Get physical page number from TLB
     new_addr_type ppn = m_entries[entry_idx].m_ppn;
-    // Combine PPN with offset to get physical address
-    return (ppn * m_config.get_page_size_bytes()) + offset;
+    // Combine PPN with offset to get physical address (using bit shift)
+    return (ppn << m_config.get_page_offset_bits()) | offset;
   }
 
   // Should not happen - translate should only be called after TLB hit
@@ -500,6 +577,20 @@ new_addr_type tlb_tag_array::translate(new_addr_type vaddr) const {
           (unsigned long long)vpn, m_core_id);
   assert(0);
   return vaddr;
+}
+
+new_addr_type tlb_tag_array::get_ppn(new_addr_type vpn) const {
+  int entry_idx = find_entry(vpn);
+  if (entry_idx >= 0) {
+    return m_entries[entry_idx].m_ppn;
+  }
+
+  // VPN not found
+  fprintf(stderr,
+          "ERROR: TLB get_ppn called for VPN 0x%llx not in TLB (core %u)\n",
+          (unsigned long long)vpn, m_core_id);
+  assert(0);
+  return 0;
 }
 
 void tlb_tag_array::fill(new_addr_type vpn, new_addr_type ppn,

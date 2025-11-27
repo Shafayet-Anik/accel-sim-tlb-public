@@ -2707,10 +2707,10 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
                                  (mem_fetch *)NULL);
   }
 
-  // Create L1D TLB if configured
+  // Create L1D TLB for 4KB pages if configured
   if (!m_config->m_L1D_TLB_config.disabled()) {
     char TLB_name[STRSIZE];
-    snprintf(TLB_name, STRSIZE, "L1D_TLB_%03d", m_sid);
+    snprintf(TLB_name, STRSIZE, "L1D_TLB_4KB_%03d", m_sid);
     m_L1D_TLB = new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_config, m_sid,
                                    m_stats);
     // Set page walk configuration if enabled
@@ -2720,6 +2720,21 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
   } else {
     m_L1D_TLB = NULL;
   }
+
+  // Create L1D TLB for 2MB huge pages if configured
+  if (!m_config->m_L1D_TLB_2MB_config.disabled()) {
+    char TLB_name[STRSIZE];
+    snprintf(TLB_name, STRSIZE, "L1D_TLB_2MB_%03d", m_sid);
+    m_L1D_TLB_2MB = new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_2MB_config,
+                                       m_sid, m_stats);
+    // Set page walk configuration if enabled
+    if (m_config->m_page_walk_config.is_enabled()) {
+      m_L1D_TLB_2MB->set_page_walk_config(m_config->m_page_walk_config);
+    }
+  } else {
+    m_L1D_TLB_2MB = NULL;
+  }
+
   m_name = "MEM ";
 }
 
@@ -4546,6 +4561,17 @@ void exec_simt_core_cluster::create_shader_core_ctx() {
       ldst_unit *ldst = m_core[i]->get_ldst_unit();
       if (ldst && ldst->get_L1D_TLB()) {
         ldst->get_L1D_TLB()->set_l2_tlb(l2_tlb);
+      }
+    }
+  }
+
+  // Connect L1 2MB TLBs to shared L2 2MB TLB if it exists
+  tlb_tag_array *l2_tlb_2mb = m_gpu->get_L2_TLB_2MB();
+  if (l2_tlb_2mb != NULL) {
+    for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; i++) {
+      ldst_unit *ldst = m_core[i]->get_ldst_unit();
+      if (ldst && ldst->get_L1D_TLB_2MB()) {
+        ldst->get_L1D_TLB_2MB()->set_l2_tlb(l2_tlb_2mb);
       }
     }
   }

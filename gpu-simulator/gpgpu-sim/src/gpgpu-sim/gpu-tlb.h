@@ -43,7 +43,26 @@ class shader_core_stats;
 // TLB replacement policy
 enum tlb_replacement_policy_t { TLB_LRU, TLB_FIFO };
 
+// Page size types
+enum page_size_t {
+  PAGE_4KB = 0,   // 12-bit offset, 4096 bytes
+  PAGE_2MB = 1,   // 21-bit offset, 2097152 bytes
+  PAGE_1GB = 2    // 30-bit offset (future support)
+};
+
+// Page size information
+struct page_size_info {
+  page_size_t type;
+  unsigned size_KB;           // Size in kilobytes
+  unsigned size_bytes;        // Size in bytes
+  unsigned offset_bits;       // Number of bits for page offset
+  new_addr_type offset_mask;  // Mask for extracting page offset
+  const char *name;           // Human-readable name
+};
+
 const char *tlb_request_status_str(enum tlb_request_status status);
+const char *page_size_str(page_size_t ps);
+page_size_info get_page_size_info(page_size_t ps);
 
 // TLB entry structure
 struct tlb_entry {
@@ -70,6 +89,9 @@ class tlb_config {
     m_num_entries = 0;
     m_page_size_KB = 4;
     m_page_size_bytes = 4096;
+    m_page_size_type = PAGE_4KB;
+    m_page_offset_bits = 12;
+    m_page_offset_mask = 0xFFF;
     m_lookup_latency = 1;
     m_miss_penalty = 100;
     m_replacement_policy = TLB_LRU;
@@ -84,6 +106,9 @@ class tlb_config {
   unsigned get_num_entries() const { return m_num_entries; }
   unsigned get_page_size_KB() const { return m_page_size_KB; }
   unsigned get_page_size_bytes() const { return m_page_size_bytes; }
+  page_size_t get_page_size_type() const { return m_page_size_type; }
+  unsigned get_page_offset_bits() const { return m_page_offset_bits; }
+  new_addr_type get_page_offset_mask() const { return m_page_offset_mask; }
   unsigned get_lookup_latency() const { return m_lookup_latency; }
   unsigned get_miss_penalty() const { return m_miss_penalty; }
   tlb_replacement_policy_t get_replacement_policy() const {
@@ -100,6 +125,9 @@ class tlb_config {
   unsigned m_num_entries;
   unsigned m_page_size_KB;
   unsigned m_page_size_bytes;
+  page_size_t m_page_size_type;
+  unsigned m_page_offset_bits;       // Number of bits for page offset (12 for 4KB, 21 for 2MB)
+  new_addr_type m_page_offset_mask;  // Mask for extracting offset (0xFFF for 4KB, 0x1FFFFF for 2MB)
   unsigned m_lookup_latency;
   unsigned m_miss_penalty;
   tlb_replacement_policy_t m_replacement_policy;
@@ -184,10 +212,11 @@ class page_walk_tracker {
   void initiate_walk(new_addr_type vpn, mem_fetch *mf,
                      unsigned long long start_cycle, unsigned latency);
 
-  // Initiate a multi-level page walk (x86-64 4-level)
+  // Initiate a multi-level page walk (x86-64 4-level for 4KB, 3-level for 2MB)
   void initiate_multilevel_walk(new_addr_type vpn, mem_fetch *mf,
                                 unsigned long long start_cycle,
-                                const page_walk_config &config);
+                                const page_walk_config &config,
+                                page_size_t page_size = PAGE_4KB);
 
   // Add a request to an existing pending walk
   void add_pending_request(new_addr_type vpn, mem_fetch *mf);
@@ -222,8 +251,9 @@ class page_walk_tracker {
 
     // Multi-level page walk state
     bool is_multilevel;
+    page_size_t page_size;       // Page size for this walk (determines walk depth)
     unsigned current_level;      // Current level being accessed
-    unsigned total_levels;       // Total levels to walk
+    unsigned total_levels;       // Total levels to walk (4 for 4KB, 3 for 2MB)
     unsigned levels_remaining;   // Levels left to access
     unsigned level_latency[4];   // Latency for each level
   };
@@ -277,14 +307,22 @@ class tlb_tag_array {
   // Print TLB statistics
   void print(FILE *fp) const;
 
-  // Get VPN from virtual address
+  // Get VPN from virtual address (using bit shift for efficiency)
   new_addr_type get_vpn(new_addr_type vaddr) const {
-    return vaddr / m_config.get_page_size_bytes();
+    return vaddr >> m_config.get_page_offset_bits();
   }
 
-  // Get page offset from virtual address
+  // Get page offset from virtual address (using bit mask for efficiency)
   new_addr_type get_page_offset(new_addr_type vaddr) const {
-    return vaddr % m_config.get_page_size_bytes();
+    return vaddr & m_config.get_page_offset_mask();
+  }
+
+  // Get PPN for a given VPN (for L2 TLB filling L1)
+  new_addr_type get_ppn(new_addr_type vpn) const;
+
+  // Get page size type
+  page_size_t get_page_size_type() const {
+    return m_config.get_page_size_type();
   }
 
   // Check if TLB is full

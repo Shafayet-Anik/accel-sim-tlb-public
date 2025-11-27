@@ -633,6 +633,7 @@ class gpgpu_sim : public gpgpu_t {
 
   // Get shared L2 TLB
   class tlb_tag_array *get_L2_TLB() { return m_L2_TLB; }
+  class tlb_tag_array *get_L2_TLB_2MB() { return m_L2_TLB_2MB; }
 
   void perf_memcpy_to_gpu(size_t dst_start_addr, size_t count);
 
@@ -696,7 +697,8 @@ class gpgpu_sim : public gpgpu_t {
   class memory_sub_partition **m_memory_sub_partition;
 
   // Shared L2 TLB
-  class tlb_tag_array *m_L2_TLB;
+  class tlb_tag_array *m_L2_TLB;       // L2 TLB for 4KB pages
+  class tlb_tag_array *m_L2_TLB_2MB;   // L2 TLB for 2MB huge pages
 
   std::vector<kernel_info_t *> m_running_kernels;
   unsigned m_last_issued_kernel;
