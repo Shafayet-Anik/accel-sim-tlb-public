@@ -99,29 +99,61 @@ void tlb_config::init(char *config) {
   m_config_string = config;
 
   // Parse configuration string
-  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>]
-  // Example: "64:4:1:100" (no MSHR) or "64:4:1:100:16:4" (with MSHR)
-  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
-                    &m_lookup_latency, &m_miss_penalty, &m_mshr_entries, &m_mshr_max_merge);
+  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>]]
+  // Example: "64:4:1:100" (no MSHR, fully assoc)
+  //          "64:4:1:100:16:4" (with MSHR, fully assoc)
+  //          "1024:4:5:80:128:8:16" (with MSHR, 16-way set-assoc)
+  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
+                    &m_lookup_latency, &m_miss_penalty, &m_mshr_entries, &m_mshr_max_merge,
+                    &m_num_ways);
 
   if (ntok == 4) {
-    // Backward compatibility: no MSHR configuration
+    // Backward compatibility: no MSHR, fully associative
     m_mshr_enabled = false;
     m_mshr_entries = 0;
     m_mshr_max_merge = 0;
+    m_num_ways = m_num_entries;
+    m_num_sets = 1;
+    m_fully_associative = true;
   } else if (ntok == 6) {
-    // New format with MSHR configuration
+    // MSHR enabled, fully associative (backward compatible)
     m_mshr_enabled = true;
     if (m_mshr_entries == 0 || m_mshr_max_merge == 0) {
       fprintf(stderr, "Error: MSHR entries and max_merge must be > 0\n");
       exit_parse_error();
     }
+    m_num_ways = m_num_entries;
+    m_num_sets = 1;
+    m_fully_associative = true;
+  } else if (ntok == 7) {
+    // MSHR enabled, set-associative
+    m_mshr_enabled = true;
+    if (m_mshr_entries == 0 || m_mshr_max_merge == 0) {
+      fprintf(stderr, "Error: MSHR entries and max_merge must be > 0\n");
+      exit_parse_error();
+    }
+
+    // Validate set-associative parameters
+    if (m_num_ways == 0) {
+      fprintf(stderr, "Error: Associativity (num_ways) must be > 0\n");
+      exit_parse_error();
+    }
+    if (m_num_entries % m_num_ways != 0) {
+      fprintf(stderr, "Error: num_entries (%u) must be divisible by associativity (%u)\n",
+              m_num_entries, m_num_ways);
+      exit_parse_error();
+    }
+
+    m_num_sets = m_num_entries / m_num_ways;
+    m_fully_associative = (m_num_sets == 1);
   } else {
     fprintf(stderr,
             "Error: Invalid TLB configuration string '%s'\n"
             "Expected format: "
-            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>]\n"
-            "Example: 64:4:1:100 or 64:4:1:100:16:4\n",
+            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>]]\n"
+            "Example: 64:4:1:100 (fully assoc, no MSHR)\n"
+            "         64:4:1:100:16:4 (fully assoc, with MSHR)\n"
+            "         1024:4:5:80:128:8:16 (16-way set-assoc, with MSHR)\n",
             config);
     exit_parse_error();
   }
@@ -480,6 +512,16 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mshr_alloc_fail = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
+
+  // Print initialization message
+  if (m_config.is_fully_associative()) {
+    printf("Created TLB %s: %u entries (fully associative), %u KB pages\n",
+           m_name, m_config.get_num_entries(), m_config.get_page_size_KB());
+  } else {
+    printf("Created TLB %s: %u entries (%u sets x %u ways), %u KB pages\n",
+           m_name, m_config.get_num_entries(), m_config.get_num_sets(),
+           m_config.get_num_ways(), m_config.get_page_size_KB());
+  }
 }
 
 void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
@@ -754,6 +796,18 @@ void tlb_tag_array::print(FILE *fp) const {
   }
 
   fprintf(fp, "Num Entries:     %u\n", m_config.get_num_entries());
+
+  // Print set-associative configuration
+  if (m_config.is_fully_associative()) {
+    fprintf(fp, "Associativity:   Fully Associative (%u ways)\n",
+            m_config.get_num_entries());
+  } else {
+    fprintf(fp, "Associativity:   %u-way Set-Associative\n",
+            m_config.get_num_ways());
+    fprintf(fp, "Num Sets:        %u\n", m_config.get_num_sets());
+    fprintf(fp, "Ways per Set:    %u\n", m_config.get_num_ways());
+  }
+
   fprintf(fp, "Page Size:       %u KB (%u bytes)\n",
           m_config.get_page_size_KB(), m_config.get_page_size_bytes());
   fprintf(fp, "Lookup Latency:  %u cycles\n", m_config.get_lookup_latency());
@@ -846,39 +900,50 @@ bool tlb_tag_array::is_full() const {
 // ============================================================================
 
 int tlb_tag_array::find_entry(new_addr_type vpn) const {
-  for (unsigned i = 0; i < m_entries.size(); i++) {
-    if (m_entries[i].m_valid && m_entries[i].m_vpn == vpn) {
-      return i;
+  unsigned set_index = get_set_index(vpn);
+
+  // Search only within the set for this VPN
+  for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
+    unsigned idx = get_entry_index(set_index, way);
+
+    if (m_entries[idx].m_valid && m_entries[idx].m_vpn == vpn) {
+      return idx;
     }
   }
+
   return -1;  // Not found
 }
 
-unsigned tlb_tag_array::find_lru_entry() const {
+unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn) const {
   assert(m_entries.size() > 0);
 
-  unsigned lru_idx = 0;
-  unsigned long long oldest_time = m_entries[0].m_last_access_time;
+  unsigned set_index = get_set_index(vpn);
+  unsigned lru_idx = get_entry_index(set_index, 0);
+  unsigned long long oldest_time = ULLONG_MAX;
 
-  // Find entry with oldest access time
-  for (unsigned i = 1; i < m_entries.size(); i++) {
-    if (!m_entries[i].m_valid) {
-      // Found invalid entry, use it
-      return i;
+  // Search for invalid entry first (prefer over eviction)
+  for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
+    unsigned idx = get_entry_index(set_index, way);
+
+    if (!m_entries[idx].m_valid) {
+      return idx;  // Use invalid entry
     }
-    if (m_entries[i].m_last_access_time < oldest_time) {
-      oldest_time = m_entries[i].m_last_access_time;
-      lru_idx = i;
+
+    // Track LRU among valid entries
+    if (m_entries[idx].m_last_access_time < oldest_time) {
+      oldest_time = m_entries[idx].m_last_access_time;
+      lru_idx = idx;
     }
   }
 
+  // All entries valid, return LRU
   return lru_idx;
 }
 
 void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
                                    unsigned long long cycle) {
-  // Find LRU entry
-  unsigned entry_idx = find_lru_entry();
+  // Find LRU entry in the set for this VPN
+  unsigned entry_idx = find_lru_entry(vpn);
 
   // Allocate entry
   m_entries[entry_idx].m_valid = true;

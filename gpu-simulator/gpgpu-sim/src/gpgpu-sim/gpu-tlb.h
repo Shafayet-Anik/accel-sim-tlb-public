@@ -98,6 +98,10 @@ class tlb_config {
     m_mshr_enabled = false;
     m_mshr_entries = 0;
     m_mshr_max_merge = 0;
+    // Set-associative configuration (default: fully associative)
+    m_num_ways = 0;
+    m_num_sets = 1;
+    m_fully_associative = true;
   }
 
   void init(char *config);
@@ -121,6 +125,11 @@ class tlb_config {
   unsigned get_mshr_entries() const { return m_mshr_entries; }
   unsigned get_mshr_max_merge() const { return m_mshr_max_merge; }
 
+  // Set-associative accessors
+  unsigned get_num_ways() const { return m_num_ways; }
+  unsigned get_num_sets() const { return m_num_sets; }
+  bool is_fully_associative() const { return m_fully_associative; }
+
   char *m_config_string;
 
  private:
@@ -141,6 +150,10 @@ class tlb_config {
   bool m_mshr_enabled;               // Whether MSHR is enabled
   unsigned m_mshr_entries;           // Max concurrent TLB misses (16 for L1, 128 for L2)
   unsigned m_mshr_max_merge;         // Max requests per MSHR entry (4 typical)
+  // Set-associative configuration
+  unsigned m_num_ways;               // Ways per set (associativity)
+  unsigned m_num_sets;               // Number of sets
+  bool m_fully_associative;          // True if num_sets == 1
 };
 
 // Page walk configuration for multi-level page tables
@@ -388,11 +401,24 @@ class tlb_tag_array {
   bool is_full() const;
 
  private:
+  // Set-associative helper functions
+  unsigned get_set_index(new_addr_type vpn) const {
+    if (m_config.is_fully_associative()) {
+      return 0;  // Single set for fully associative
+    }
+    // Simple modulo hash for set indexing
+    return vpn % m_config.get_num_sets();
+  }
+
+  unsigned get_entry_index(unsigned set_index, unsigned way) const {
+    return set_index * m_config.get_num_ways() + way;
+  }
+
   // Find entry for given VPN
   int find_entry(new_addr_type vpn) const;
 
-  // Find LRU entry for eviction
-  unsigned find_lru_entry() const;
+  // Find LRU entry for eviction (now takes VPN for set selection)
+  unsigned find_lru_entry(new_addr_type vpn) const;
 
   // Allocate a new entry
   void allocate_entry(new_addr_type vpn, new_addr_type ppn,
