@@ -72,7 +72,10 @@
 #ifdef GPGPUSIM_POWER_MODEL
 #include "power_interface.h"
 #else
-class gpgpu_sim_wrapper {};
+class gpgpu_sim_wrapper {
+ public:
+  PowerscalingCoefficients* get_scaling_coeffs() { return nullptr; }
+};
 #endif
 
 #include <stdio.h>
@@ -81,7 +84,9 @@ class gpgpu_sim_wrapper {};
 #include <sstream>
 #include <string>
 
-// #define MAX(a, b) (((a) > (b)) ? (a) : (b)) //redefined
+#ifndef MAX
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#endif
 
 bool g_interactive_debugger_enabled = false;
 
@@ -1689,6 +1694,26 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
       total_l2_css.print_port_stats(stdout, "L2_cache");
     }
   }
+
+  // Print TLB MSHR statistics
+  printf("\n========= TLB MSHR Statistics =========\n");
+
+  // Print L2 TLB MSHR statistics (shared TLB)
+  if (m_L2_TLB != NULL) {
+    printf("\n--- L2 TLB (Shared) ---\n");
+    m_L2_TLB->print_stats(stdout);
+  }
+  if (m_L2_TLB_2MB != NULL) {
+    printf("\n--- L2 TLB 2MB (Shared) ---\n");
+    m_L2_TLB_2MB->print_stats(stdout);
+  }
+
+  // Print L1 TLB MSHR statistics from first core as representative sample
+  if (m_cluster[0] != NULL) {
+    printf("\n--- L1 TLB Sample (from core 0) ---\n");
+    m_cluster[0]->print_tlb_stats(stdout);
+  }
+  printf("========================================\n\n");
 
   if (m_config.gpgpu_cflog_interval != 0) {
     spill_log_to_file(stdout, 1, gpu_sim_cycle);

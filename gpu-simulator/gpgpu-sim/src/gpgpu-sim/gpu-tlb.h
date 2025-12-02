@@ -95,6 +95,9 @@ class tlb_config {
     m_lookup_latency = 1;
     m_miss_penalty = 100;
     m_replacement_policy = TLB_LRU;
+    m_mshr_enabled = false;
+    m_mshr_entries = 0;
+    m_mshr_max_merge = 0;
   }
 
   void init(char *config);
@@ -114,6 +117,9 @@ class tlb_config {
   tlb_replacement_policy_t get_replacement_policy() const {
     return m_replacement_policy;
   }
+  bool mshr_enabled() const { return m_mshr_enabled; }
+  unsigned get_mshr_entries() const { return m_mshr_entries; }
+  unsigned get_mshr_max_merge() const { return m_mshr_max_merge; }
 
   char *m_config_string;
 
@@ -131,6 +137,10 @@ class tlb_config {
   unsigned m_lookup_latency;
   unsigned m_miss_penalty;
   tlb_replacement_policy_t m_replacement_policy;
+  // MSHR (Miss Status Holding Register) configuration
+  bool m_mshr_enabled;               // Whether MSHR is enabled
+  unsigned m_mshr_entries;           // Max concurrent TLB misses (16 for L1, 128 for L2)
+  unsigned m_mshr_max_merge;         // Max requests per MSHR entry (4 typical)
 };
 
 // Page walk configuration for multi-level page tables
@@ -271,6 +281,52 @@ class page_walk_tracker {
   unsigned long long m_level_accesses[4];  // Accesses per PT level
 };
 
+// MSHR (Miss Status Holding Register) table for TLB
+// Manages concurrent TLB misses and request coalescing
+class tlb_mshr_table {
+ public:
+  tlb_mshr_table(unsigned num_entries, unsigned max_merged);
+  ~tlb_mshr_table();
+
+  // Check if VPN already has pending page walk
+  bool probe(new_addr_type vpn) const;
+
+  // Check if can allocate/merge for this VPN
+  bool full(new_addr_type vpn) const;
+
+  // Add or merge request for this VPN
+  void add(new_addr_type vpn, mem_fetch *mf);
+
+  // Mark page walk complete, entry ready to fill TLB
+  void mark_ready(new_addr_type vpn);
+
+  // Get next ready request
+  mem_fetch *next_access();
+
+  // Check for ready entries
+  bool access_ready() const { return !m_current_response.empty(); }
+
+  // Get number of entries currently in use
+  unsigned get_num_entries() const { return m_data.size(); }
+
+  // Statistics
+  void print_stats(FILE *fp) const;
+
+ private:
+  const unsigned m_num_entries;      // Max MSHR entries
+  const unsigned m_max_merged;       // Max requests per entry
+
+  struct mshr_entry {
+    std::list<mem_fetch *> m_list;   // Coalesced requests
+    bool m_ready;                     // Page walk completed
+  };
+
+  typedef std::map<new_addr_type, mshr_entry> table;
+  table m_data;  // VPN → MSHR entry mapping
+
+  std::list<new_addr_type> m_current_response;  // Ready VPNs
+};
+
 // Main TLB class
 class tlb_tag_array {
  public:
@@ -306,6 +362,9 @@ class tlb_tag_array {
 
   // Print TLB statistics
   void print(FILE *fp) const;
+
+  // Print detailed TLB statistics including MSHR stats
+  void print_stats(FILE *fp) const;
 
   // Get VPN from virtual address (using bit shift for efficiency)
   new_addr_type get_vpn(new_addr_type vaddr) const {
@@ -361,6 +420,9 @@ class tlb_tag_array {
   // Page walk tracker
   page_walk_tracker m_page_walk_tracker;
 
+  // MSHR table for concurrent TLB misses
+  tlb_mshr_table *m_mshrs;
+
   // Lookup latency queue (for pipelined access)
   std::list<mem_fetch *> m_lookup_queue;
   unsigned m_lookup_latency_remaining;
@@ -375,6 +437,10 @@ class tlb_tag_array {
   unsigned long long m_miss_count;
   unsigned long long m_stall_count;
   unsigned long long m_l2_hit_count;  // Hits in L2 after L1 miss
+  // MSHR statistics
+  unsigned long long m_mshr_hits;
+  unsigned long long m_mshr_merge_fail;
+  unsigned long long m_mshr_alloc_fail;
 
   // Current cycle
   unsigned long long m_current_cycle;

@@ -136,23 +136,45 @@ and follow the instructions.
 
 A simulator frontend that consumes SASS traces and feeds them into a performance model. The intial release of Accel-Sim coincides with the release of [GPGPU-Sim 4.0](https://github.com/accel-sim/accel-sim-framework/blob/dev/gpu-simulator/gpgpu-sim4.md), which acts as the detailed performance model. To build the Accel-Sim simulator that uses the traces, do the following:
 
+**Option 1: Build GPGPU-Sim directly (recommended for development):**
+
 ```bash
+# Navigate to GPGPU-Sim directory
+cd gpu-simulator/gpgpu-sim
+
+# Set required environment variables
+export GPGPUSIM_ROOT=$(pwd)
+export CUDA_INSTALL_PATH=/usr/local/cuda
+export GPGPUSIM_SETUP_ENVIRONMENT_WAS_RUN=1
+
+# Build GPGPU-Sim
+make -j8
+```
+
+**Option 2: Build full Accel-Sim with setup script:**
+
+```bash
+# Install Python dependencies
 pip3 install -r requirements.txt
+
+# Source environment setup (sets GPGPUSIM_ROOT, CUDA_INSTALL_PATH, etc.)
 source ./gpu-simulator/setup_environment.sh
 
 # Build with make
-make -j -C ./gpu-simulator/
+make -j8 -C ./gpu-simulator/
 
-# Build with CMake
-cmake -S ./gpu-simulator/ -B ./gpu-simulator/build
-cmake --build ./gpu-simulator/build -j8
-cmake --install ./gpu-simulator/build
+# Alternative: Build with CMake
+# cmake -S ./gpu-simulator/ -B ./gpu-simulator/build
+# cmake --build ./gpu-simulator/build -j8
+# cmake --install ./gpu-simulator/build
 ```
 
 This will produce an executable in:
 ```bash
 ./gpu-simulator/bin/release/accel-sim.out
 ```
+
+**Note:** Option 1 builds only GPGPU-Sim (the performance model), while Option 2 builds the full Accel-Sim stack including the trace-driven frontend. For TLB development and testing, Option 1 is sufficient.
 
 Running the [simple example](#a-simple-example) in the [tracer section](#accel-sim-tracer):
 
@@ -478,77 +500,151 @@ Expected performance impact when enabling TLB (compared to perfect TLB):
    - Resume memory request with translated address
 6. **Cache Access**: Physical address proceeds to L1D cache
 
-**Key Implementation Files:**
+#### Building and Running with TLB Support
 
-| File | Description |
-|------|-------------|
-| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.h` | TLB class definitions |
-| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.cc` | TLB implementation |
-| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.h` | TLB integration in shader core |
-| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.cc` | TLB in memory pipeline |
+##### 1. Initial Build
 
-**Power Modeling:**
-
-The TLB implementation is fully integrated with AccelWattch. After simulation, TLB power is reported in AccelWattch XML files:
-
-```xml
-<component id="system.core0.dtlb" name="dtlb">
-  <!-- Power metrics for data TLB -->
-</component>
-```
-
-Power components include dynamic power (energy per TLB access), leakage power (static consumption), and additional energy for page walks.
-
-**Additional Documentation:**
-
-For detailed implementation information, see [TLB_IMPLEMENTATION_PLAN.md](TLB_IMPLEMENTATION_PLAN.md)
-
-#### Running Accel-Sim with TLB Support
-
-**Building the Simulator:**
+**First-time build or building from clean state:**
 
 ```bash
-# Navigate to simulator directory
-cd /path/to/accel-sim-framework/gpu-simulator
+# Navigate to GPGPU-Sim directory
+cd gpu-simulator/gpgpu-sim
 
-# Source the environment setup script
-source setup_environment.sh
+# Set required environment variables
+export GPGPUSIM_ROOT=$(pwd)
+export CUDA_INSTALL_PATH=/usr/local/cuda
+export GPGPUSIM_SETUP_ENVIRONMENT_WAS_RUN=1
 
-# Clean build (if needed)
-make clean
-
-# Build with parallel jobs
+# Build GPGPU-Sim library
 make -j8
-```
 
-**Setting Up Environment Variables:**
+# Build Accel-Sim binary
+cd ..
+source ./setup_environment.sh
+make -j8
 
-Before running simulations, you **must** set the `LD_LIBRARY_PATH` to include the GPGPU-Sim library directory. This is critical - the simulator will fail with symbol lookup errors without it.
-
-```bash
-# Export LD_LIBRARY_PATH (adjust CUDA version as needed)
-export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
-
-# Or use the full path from the repo root
+# Set library path for running
 export LD_LIBRARY_PATH=$(pwd)/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
 ```
 
-**Running a Single Simulation:**
+##### 2. Clean Rebuild (After Code Changes)
+
+⚠️ **CRITICAL**: If you modify TLB or simulator source code, you **MUST** perform a clean rebuild to avoid library/binary compatibility issues.
+
+**Symptoms indicating you need a clean rebuild:**
+- Segmentation fault during simulator initialization (especially after "Total number of memory sub partition = X")
+- Symbol lookup errors: `undefined reference to` or `symbol lookup error`
+- Crashes that occur even when your new code is disabled
+- Simulator works without your changes but crashes with them
+
+**Clean rebuild procedure:**
 
 ```bash
-# Set library path
-export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+# Step 1: Clean GPGPU-Sim
+cd /path/to/accel-sim-framework/gpu-simulator/gpgpu-sim
+make clean
 
-# Run the simulator
+# Step 2: Rebuild GPGPU-Sim library
+export GPGPUSIM_ROOT=$(pwd)
+export CUDA_INSTALL_PATH=/usr/local/cuda
+export GPGPUSIM_SETUP_ENVIRONMENT_WAS_RUN=1
+make -j8
+
+# Step 3: Clean and rebuild Accel-Sim binary
+cd /path/to/accel-sim-framework/gpu-simulator
+source ./setup_environment.sh
+make clean -C ./
+make -j8
+
+# Step 4: Verify new binary timestamp
+ls -lh ./bin/release/accel-sim.out
+
+# Step 5: Set library path
+export LD_LIBRARY_PATH=$(pwd)/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+```
+
+**Why clean rebuild is necessary:**
+- Header file changes may not trigger recompilation of dependent source files
+- Old object files (`.o`) can link against outdated library symbols
+- The shared library and binary must be from the same build to avoid symbol mismatches
+- Incremental builds can leave stale artifacts causing runtime crashes
+
+##### 3. TLB Configuration
+
+**Basic TLB Configuration:**
+
+Edit `gpgpusim.config` to configure TLB parameters:
+
+```bash
+# L1 Data TLB (per-core)
+# Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
+-gpgpu_dtlb_config 128:4:1:80
+
+# L2 Shared TLB (all cores)
+# Format: same as L1
+-gpgpu_l2tlb_config 1024:4:5:80
+
+# Huge page support (optional, 2MB pages)
+-gpgpu_dtlb_2mb_config 64:2048:1:80
+-gpgpu_l2tlb_2mb_config 512:2048:5:80
+```
+
+**MSHR Configuration (Advanced):**
+
+Enable MSHR for concurrent TLB miss handling with request coalescing:
+
+```bash
+# L1 Data TLB with MSHR
+# Format: <entries>:<page_size_KB>:<lookup_lat>:<miss_penalty>:<mshr_entries>:<max_merge>
+-gpgpu_dtlb_config 128:4:1:80:16:4
+
+# L2 TLB with MSHR
+-gpgpu_l2tlb_config 1024:4:5:80:128:8
+```
+
+**MSHR Parameter Guidelines:**
+- `mshr_entries`: Concurrent TLB misses (L1: 16-128, L2: 64-256)
+- `max_merge`: Requests per entry (typical: 4-8)
+- Higher values reduce structural hazards but increase area/power
+- Too low → many MSHR full events (performance loss)
+- Too high → diminishing returns (wasted resources)
+
+##### 4. Running Simulations
+
+**Set environment variables before each run:**
+
+```bash
+# CRITICAL: Set LD_LIBRARY_PATH before running
+export LD_LIBRARY_PATH=/path/to/accel-sim-framework/gpu-simulator/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+```
+
+**Run a single simulation:**
+
+```bash
+cd /path/to/accel-sim-framework/gpu-simulator
+
+# Run with trace
 ./bin/release/accel-sim.out \
   -trace /path/to/traces/kernel-1.traceg \
   -config ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/gpgpusim.config \
   -config ./gpgpu-sim/configs/tested-cfgs/SM7_QV100/config_volta_islip.icnt
 ```
 
-**Verifying TLB Initialization:**
+**Quick sanity test:**
 
-When the simulator starts successfully, you should see TLB initialization messages:
+```bash
+cd sim_run_12.8/bfs-rodinia-2.0-ft/__data_graph4096_txt___data_graph4096_result_txt/QV100-SASS
+export LD_LIBRARY_PATH=/path/to/gpgpu-sim/lib/gcc-13.3.0/cuda-12080/release:$LD_LIBRARY_PATH
+
+timeout 10 /path/to/accel-sim.out -config ./gpgpusim.config -trace ./traces/kernelslist.g 2>&1 | head -50
+# Should see initialization messages, not segfaults
+```
+
+##### 5. Verification
+
+**TLB Initialization:**
+
+Successful initialization produces messages like:
 
 ```
 Created TLB L1D_TLB_000 for core 0: 128 entries, 4 KB pages
@@ -557,24 +653,51 @@ Created TLB L1D_TLB_001 for core 1: 128 entries, 4 KB pages
 Created shared L2 TLB: 1024 entries, 4 KB pages
 ```
 
-**Verifying Multi-Level TLB Operation:**
+**Multi-Level TLB Operation:**
 
-Check the simulation output for L2 TLB statistics. If L2 TLB is working correctly, you should see:
+Check L2 TLB statistics in output. Key indicator: **L2 Hits > 0**
 
 ```
 ============= L1D_TLB_000 Statistics =============
 Total Accesses:  12345
 Total Hits:      10234
 Total Misses:    2111
-L2 Hits:         1876  ← Non-zero means L2 is serving L1 misses
+L2 Hits:         1876  ← Non-zero proves L2 is serving L1 misses
 Hit Rate:        0.8289
 L2 Hit Rate:     0.8886 (88.86%) [of L1 misses]
 ==================================================
 ```
 
-The key indicator is **L2 Hits > 0**, which proves the L2 TLB is successfully serving L1 TLB misses and reducing page walks.
+**MSHR Functionality:**
 
-#### Troubleshooting
+When MSHR is enabled, look for MSHR statistics section:
+
+```
+========= TLB MSHR Statistics =========
+
+--- L2 TLB (Shared) ---
+MSHR Enabled:    Yes
+MSHR Entries:    128
+Max Merge:       8
+MSHR Hits:       1,234  ← Successful request coalescing
+MSHR Merge Fail: 567    ← Entry full (max_merge limit)
+MSHR Alloc Fail: 0      ← Table full (structural hazard)
+MSHR Hit Rate:   68.50% [of MSHR-eligible misses]
+
+--- L1 TLB Sample (from core 0) ---
+MSHR Hits:       27
+MSHR Merge Fail: 918
+MSHR Alloc Fail: 0
+MSHR Hit Rate:   2.86%
+```
+
+**MSHR Metrics Explained:**
+- **MSHR Hits**: Requests coalesced with existing entry (good - reduces page walks)
+- **MSHR Merge Fail**: Entry exists but full (hit max_merge limit)
+- **MSHR Alloc Fail**: Table completely full (structural hazard)
+- **MSHR Hit Rate**: Percentage of requests successfully coalesced
+
+##### 6. Troubleshooting
 
 **Issue 1: Symbol Lookup Error**
 
@@ -646,21 +769,11 @@ source setup_environment.sh
 make -j8
 ```
 
-**Issue 4: Stale Binary After Code Changes**
+**Issue 4: Simulator Crashes After Code Changes**
 
-**Cause:** After modifying TLB source files, the simulator binary may not be fully rebuilt.
+**Symptoms:** Segmentation fault during initialization, especially after "Total number of memory sub partition = X"
 
-**Solution:**
-```bash
-# Clean and rebuild from scratch
-cd /path/to/accel-sim-framework/gpu-simulator
-source setup_environment.sh
-make clean
-make -j8
-
-# Verify binary timestamp
-ls -lh ./bin/release/accel-sim.out
-```
+**Solution:** See **Section 2: Clean Rebuild** above for detailed procedure.
 
 **Issue 5: Configuration File Not Found**
 
@@ -764,6 +877,44 @@ cd /path/to/accel-sim-framework
 ```
 
 **Note:** The job launcher scripts in `./util/job_launching/` automatically set up the environment including `LD_LIBRARY_PATH`, so you don't need to manually export it when using `run_simulations.py`.
+
+##### 7. Additional Resources
+
+**Key Implementation Files:**
+
+| File | Description |
+|------|-------------|
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.h` | TLB class definitions, MSHR implementation |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-tlb.cc` | TLB logic, access handling, statistics |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.h` | TLB integration in shader cores |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/shader.cc` | TLB in memory pipeline |
+| `gpu-simulator/gpgpu-sim/src/gpgpu-sim/gpu-sim.cc` | TLB statistics reporting |
+
+**Power Modeling Integration:**
+
+The TLB implementation is fully integrated with AccelWattch power modeling. After simulation, TLB power statistics are reported in AccelWattch XML output files:
+
+```xml
+<component id="system.core0.dtlb" name="dtlb">
+  <stat name="dynamic_power">...</stat>
+  <stat name="leakage_power">...</stat>
+  <!-- TLB access energy, page walk energy, etc. -->
+</component>
+```
+
+Power components include:
+- **Dynamic power**: Energy per TLB access (hit and miss)
+- **Leakage power**: Static power consumption
+- **Page walk energy**: Additional energy for address translation
+
+**Documentation:**
+
+For detailed implementation information, design decisions, and development history, see:
+- [TLB_IMPLEMENTATION_PLAN.md](TLB_IMPLEMENTATION_PLAN.md) - Complete TLB architecture and implementation guide
+- [GPGPU-Sim 4.0 Documentation](https://github.com/accel-sim/accel-sim-framework/blob/dev/gpu-simulator/gpgpu-sim4.md) - Performance model details
+- [AccelWattch Documentation](AccelWattch.md) - Power modeling framework
+
+---
 
 ### Accel-Sim Correlator
 A tool that matches, plots and correlates statistics from the performance model with real hardware statistics generated by profiling tools. To use the correlator, you must first generate hardware output and simulation statistics. To generate output from the GPU, use the scripts in [./util/hw_stats](./util/hw_stats).

@@ -1872,6 +1872,17 @@ void ldst_unit::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
   }
 }
 
+void ldst_unit::print_tlb_stats(FILE *fp) {
+  if (m_L1D_TLB) {
+    fprintf(fp, "\n--- L1 Data TLB (4KB pages) ---\n");
+    m_L1D_TLB->print_stats(fp);
+  }
+  if (m_L1D_TLB_2MB) {
+    fprintf(fp, "\n--- L1 Data TLB (2MB pages) ---\n");
+    m_L1D_TLB_2MB->print_stats(fp);
+  }
+}
+
 void ldst_unit::get_cache_stats(cache_stats &cs) {
   // Adds stats to 'cs' from each cache
   if (m_L1D) cs += m_L1D->get_stats();
@@ -2163,7 +2174,8 @@ void ldst_unit::L1_latency_queue_cycle() {
           // TLB hit: translate address for L1D access
           access_addr = m_L1D_TLB->translate(access_addr);
         } else {
-          // TLB miss or pending: stall this request
+          // TLB miss, pending, or MSHR full: stall this request
+          // Handles: TLB_MISS, TLB_MISS_PENDING, TLB_RESERVATION_FAIL
           // Track stall statistics
           if (m_stats->m_num_tlb_stalls) {
             m_stats->m_num_tlb_stalls[m_sid]++;
@@ -4141,6 +4153,10 @@ void shader_core_ctx::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
   m_ldst_unit->print_cache_stats(fp, dl1_accesses, dl1_misses);
 }
 
+void shader_core_ctx::print_tlb_stats(FILE *fp) {
+  m_ldst_unit->print_tlb_stats(fp);
+}
+
 void shader_core_ctx::get_cache_stats(cache_stats &cs) {
   // Adds stats from each cache to 'cs'
   cs += m_L1I->get_stats();          // Get L1I stats
@@ -4947,6 +4963,13 @@ void simt_core_cluster::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                                           unsigned &dl1_misses) const {
   for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; ++i) {
     m_core[i]->print_cache_stats(fp, dl1_accesses, dl1_misses);
+  }
+}
+
+void simt_core_cluster::print_tlb_stats(FILE *fp) const {
+  // Print TLB stats from first core in this cluster as a sample
+  if (m_config->n_simt_cores_per_cluster > 0 && m_core[0] != NULL) {
+    m_core[0]->print_tlb_stats(fp);
   }
 }
 

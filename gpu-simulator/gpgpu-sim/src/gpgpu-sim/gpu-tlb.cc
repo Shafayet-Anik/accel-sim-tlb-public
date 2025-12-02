@@ -99,17 +99,29 @@ void tlb_config::init(char *config) {
   m_config_string = config;
 
   // Parse configuration string
-  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>
-  // Example: "64:4:1:100"
-  int ntok = sscanf(config, "%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
-                    &m_lookup_latency, &m_miss_penalty);
+  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>]
+  // Example: "64:4:1:100" (no MSHR) or "64:4:1:100:16:4" (with MSHR)
+  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
+                    &m_lookup_latency, &m_miss_penalty, &m_mshr_entries, &m_mshr_max_merge);
 
-  if (ntok != 4) {
+  if (ntok == 4) {
+    // Backward compatibility: no MSHR configuration
+    m_mshr_enabled = false;
+    m_mshr_entries = 0;
+    m_mshr_max_merge = 0;
+  } else if (ntok == 6) {
+    // New format with MSHR configuration
+    m_mshr_enabled = true;
+    if (m_mshr_entries == 0 || m_mshr_max_merge == 0) {
+      fprintf(stderr, "Error: MSHR entries and max_merge must be > 0\n");
+      exit_parse_error();
+    }
+  } else {
     fprintf(stderr,
             "Error: Invalid TLB configuration string '%s'\n"
             "Expected format: "
-            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>\n"
-            "Example: 64:4:1:100\n",
+            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>]\n"
+            "Example: 64:4:1:100 or 64:4:1:100:16:4\n",
             config);
     exit_parse_error();
   }
@@ -449,12 +461,23 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   // Initialize L2 TLB pointer
   m_l2_tlb = NULL;
 
+  // Initialize MSHR table if enabled
+  if (m_config.mshr_enabled()) {
+    m_mshrs = new tlb_mshr_table(m_config.get_mshr_entries(),
+                                  m_config.get_mshr_max_merge());
+  } else {
+    m_mshrs = NULL;
+  }
+
   // Initialize statistics
   m_access_count = 0;
   m_hit_count = 0;
   m_miss_count = 0;
   m_stall_count = 0;
   m_l2_hit_count = 0;
+  m_mshr_hits = 0;
+  m_mshr_merge_fail = 0;
+  m_mshr_alloc_fail = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
 }
@@ -469,7 +492,11 @@ void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
 }
 
 tlb_tag_array::~tlb_tag_array() {
-  // Cleanup if needed
+  // Cleanup MSHR table
+  if (m_mshrs) {
+    delete m_mshrs;
+    m_mshrs = NULL;
+  }
 }
 
 enum tlb_request_status tlb_tag_array::probe(new_addr_type vaddr) const {
@@ -531,30 +558,74 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     }
   }
 
-  // L1 and L2 miss - check if page walk is already pending
-  if (m_page_walk_tracker.is_walk_pending(vpn)) {
-    // Add this request to the pending walk
-    m_page_walk_tracker.add_pending_request(vpn, mf);
-    m_stall_count++;
-    update_stats(false, false, true);
-    return TLB_MISS_PENDING;
-  }
+  // L1 and L2 miss - handle with MSHR if enabled
+  if (m_mshrs) {
+    // MSHR-based miss handling
+    bool mshr_hit = m_mshrs->probe(vpn);
+    bool mshr_avail = !m_mshrs->full(vpn);
 
-  // New TLB MISS - initiate page walk
-  m_miss_count++;
+    if (mshr_hit && mshr_avail) {
+      // MSHR HIT: Merge with existing page walk
+      m_mshrs->add(vpn, mf);
+      m_mshr_hits++;
+      m_stall_count++;
+      update_stats(false, false, true);
+      return TLB_MISS_PENDING;
 
-  // Use multi-level page walk if configured, otherwise use simple walk
-  if (m_page_walk_config.is_enabled()) {
-    m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                  m_page_walk_config,
-                                                  m_config.get_page_size_type());
+    } else if (!mshr_hit && mshr_avail) {
+      // MSHR MISS: Allocate new entry and start page walk
+      m_mshrs->add(vpn, mf);
+      m_miss_count++;
+
+      // Initiate page walk
+      if (m_page_walk_config.is_enabled()) {
+        m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
+                                                      m_page_walk_config,
+                                                      m_config.get_page_size_type());
+      } else {
+        m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
+                                           m_config.get_miss_penalty());
+      }
+
+      update_stats(false, true, false);
+      return TLB_MISS_PENDING;
+
+    } else {
+      // MSHR FULL: Cannot handle this miss now
+      if (mshr_hit)
+        m_mshr_merge_fail++;
+      else
+        m_mshr_alloc_fail++;
+      m_stall_count++;
+      update_stats(false, false, true);
+      return TLB_RESERVATION_FAIL;
+    }
   } else {
-    m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
-                                       m_config.get_miss_penalty());
-  }
+    // Legacy mode: No MSHR, use old page walk tracker coalescing
+    if (m_page_walk_tracker.is_walk_pending(vpn)) {
+      // Add this request to the pending walk
+      m_page_walk_tracker.add_pending_request(vpn, mf);
+      m_stall_count++;
+      update_stats(false, false, true);
+      return TLB_MISS_PENDING;
+    }
 
-  update_stats(false, true, false);
-  return TLB_MISS;
+    // New TLB MISS - initiate page walk
+    m_miss_count++;
+
+    // Use multi-level page walk if configured, otherwise use simple walk
+    if (m_page_walk_config.is_enabled()) {
+      m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
+                                                    m_page_walk_config,
+                                                    m_config.get_page_size_type());
+    } else {
+      m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
+                                         m_config.get_miss_penalty());
+    }
+
+    update_stats(false, true, false);
+    return TLB_MISS;
+  }
 }
 
 new_addr_type tlb_tag_array::translate(new_addr_type vaddr) const {
@@ -635,8 +706,23 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
       m_l2_tlb->fill(vpn, ppn, current_cycle);
     }
 
+    // Mark MSHR entry as ready if MSHR is enabled and VPN is in MSHR
+    if (m_mshrs && m_mshrs->probe(vpn)) {
+      m_mshrs->mark_ready(vpn);
+    }
+
     // Note: The waiting mem_fetch requests are handled by the caller
     // (ldst_unit), which will retry the TLB access next cycle
+  }
+
+  // Process ready MSHR entries (release completed requests)
+  if (m_mshrs) {
+    while (m_mshrs->access_ready()) {
+      mem_fetch *mf = m_mshrs->next_access();
+      // Request can retry TLB access next cycle
+      // The mem_fetch is returned to the caller via retry logic
+      (void)mf;  // Suppress unused variable warning
+    }
   }
 }
 
@@ -712,6 +798,27 @@ void tlb_tag_array::print(FILE *fp) const {
     }
   }
 
+  // Print MSHR statistics if enabled
+  if (m_mshrs) {
+    fprintf(fp, "\n--- MSHR Statistics ---\n");
+    fprintf(fp, "MSHR Enabled:    Yes\n");
+    fprintf(fp, "MSHR Entries:    %u\n", m_config.get_mshr_entries());
+    fprintf(fp, "Max Merge:       %u\n", m_config.get_mshr_max_merge());
+    fprintf(fp, "MSHR Hits:       %llu\n", m_mshr_hits);
+    fprintf(fp, "MSHR Merge Fail: %llu\n", m_mshr_merge_fail);
+    fprintf(fp, "MSHR Alloc Fail: %llu\n", m_mshr_alloc_fail);
+
+    unsigned long long total_mshr_requests = m_mshr_hits + m_mshr_merge_fail + m_mshr_alloc_fail;
+    if (total_mshr_requests > 0) {
+      float mshr_hit_rate = (float)m_mshr_hits / (float)total_mshr_requests;
+      fprintf(fp, "MSHR Hit Rate:   %.4f (%.2f%%) [of MSHR-eligible misses]\n",
+              mshr_hit_rate, mshr_hit_rate * 100.0f);
+    }
+
+    fprintf(fp, "\nMSHR Table State:\n");
+    m_mshrs->print_stats(fp);
+  }
+
   // Print occupancy
   unsigned valid_entries = 0;
   for (unsigned i = 0; i < m_entries.size(); i++) {
@@ -720,6 +827,11 @@ void tlb_tag_array::print(FILE *fp) const {
   fprintf(fp, "\nOccupancy:       %u / %u (%.2f%%)\n", valid_entries,
           m_config.get_num_entries(),
           (float)valid_entries / (float)m_config.get_num_entries() * 100.0f);
+}
+
+void tlb_tag_array::print_stats(FILE *fp) const {
+  // Print detailed TLB statistics including MSHR stats
+  print(fp);
 }
 
 bool tlb_tag_array::is_full() const {
@@ -787,5 +899,107 @@ void tlb_tag_array::update_stats(bool hit, bool miss, bool stall) {
     if (!hit && m_stats->m_num_tlb_misses) {
       m_stats->m_num_tlb_misses[m_core_id]++;
     }
+  }
+}
+
+//////////////////////////
+// TLB MSHR Implementation
+//////////////////////////
+
+tlb_mshr_table::tlb_mshr_table(unsigned num_entries, unsigned max_merged)
+    : m_num_entries(num_entries), m_max_merged(max_merged) {
+  // Initialize empty MSHR table
+}
+
+tlb_mshr_table::~tlb_mshr_table() {
+  // Clean up any remaining entries
+  m_data.clear();
+  m_current_response.clear();
+}
+
+bool tlb_mshr_table::probe(new_addr_type vpn) const {
+  // Check if VPN already has an MSHR entry
+  return m_data.find(vpn) != m_data.end();
+}
+
+bool tlb_mshr_table::full(new_addr_type vpn) const {
+  table::const_iterator iter = m_data.find(vpn);
+  
+  if (iter != m_data.end()) {
+    // Entry exists - check if we can merge
+    const mshr_entry &entry = iter->second;
+    return entry.m_list.size() >= m_max_merged;
+  } else {
+    // No entry - check if we can allocate a new one
+    return m_data.size() >= m_num_entries;
+  }
+}
+
+void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf) {
+  table::iterator iter = m_data.find(vpn);
+  
+  if (iter != m_data.end()) {
+    // Merge with existing entry
+    mshr_entry &entry = iter->second;
+    assert(entry.m_list.size() < m_max_merged);
+    entry.m_list.push_back(mf);
+  } else {
+    // Allocate new entry
+    assert(m_data.size() < m_num_entries);
+    mshr_entry new_entry;
+    new_entry.m_list.push_back(mf);
+    new_entry.m_ready = false;
+    m_data[vpn] = new_entry;
+  }
+}
+
+void tlb_mshr_table::mark_ready(new_addr_type vpn) {
+  table::iterator iter = m_data.find(vpn);
+  assert(iter != m_data.end());  // Entry must exist
+  
+  mshr_entry &entry = iter->second;
+  assert(!entry.m_ready);  // Should not already be ready
+  entry.m_ready = true;
+  
+  // Add to ready queue
+  m_current_response.push_back(vpn);
+}
+
+mem_fetch *tlb_mshr_table::next_access() {
+  assert(!m_current_response.empty());
+  
+  // Get next ready VPN
+  new_addr_type vpn = m_current_response.front();
+  
+  table::iterator iter = m_data.find(vpn);
+  assert(iter != m_data.end());
+  mshr_entry &entry = iter->second;
+  assert(entry.m_ready);
+  assert(!entry.m_list.empty());
+  
+  // Pop one request from the list
+  mem_fetch *mf = entry.m_list.front();
+  entry.m_list.pop_front();
+  
+  // If list is empty, remove entry
+  if (entry.m_list.empty()) {
+    m_data.erase(iter);
+    m_current_response.pop_front();
+  }
+  
+  return mf;
+}
+
+void tlb_mshr_table::print_stats(FILE *fp) const {
+  fprintf(fp, "  MSHR entries in use: %lu / %u\n", m_data.size(), m_num_entries);
+  
+  unsigned total_requests = 0;
+  for (table::const_iterator iter = m_data.begin(); iter != m_data.end(); ++iter) {
+    total_requests += iter->second.m_list.size();
+  }
+  
+  if (!m_data.empty()) {
+    fprintf(fp, "  Average requests per MSHR entry: %.2f\n",
+            (double)total_requests / m_data.size());
   }
 }
