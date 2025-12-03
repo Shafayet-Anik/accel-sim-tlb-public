@@ -182,6 +182,16 @@ class page_walk_config {
     m_level_latency[3] = 20;  // PT
     m_pwc_enabled = false;
     m_pwc_size = 32;  // Page Walk Cache size
+    // Multi-level PWC configuration (default: single-level)
+    m_pwc_multilevel = false;
+    m_pwc_l1_size = 16;  // PML4 level cache
+    m_pwc_l2_size = 16;  // PDPT level cache
+    m_pwc_l3_size = 16;  // PD level cache
+    // Parallel walker configuration (default: sequential mode)
+    m_parallel_walkers_enabled = false;
+    m_num_walkers = 1;           // Sequential by default
+    m_page_walk_queue_size = 16; // Small queue for sequential mode
+    m_memory_ports = 16;         // Memory ports for PT access
   }
 
   void init(const char *config_str);
@@ -201,6 +211,18 @@ class page_walk_config {
   bool is_pwc_enabled() const { return m_pwc_enabled; }
   unsigned get_pwc_size() const { return m_pwc_size; }
 
+  // Multi-level PWC accessors
+  bool is_pwc_multilevel() const { return m_pwc_multilevel; }
+  unsigned get_pwc_l1_size() const { return m_pwc_l1_size; }
+  unsigned get_pwc_l2_size() const { return m_pwc_l2_size; }
+  unsigned get_pwc_l3_size() const { return m_pwc_l3_size; }
+
+  // Parallel walker accessors
+  bool is_parallel_walkers_enabled() const { return m_parallel_walkers_enabled; }
+  unsigned get_num_walkers() const { return m_num_walkers; }
+  unsigned get_page_walk_queue_size() const { return m_page_walk_queue_size; }
+  unsigned get_memory_ports() const { return m_memory_ports; }
+
   const char *m_config_string;
 
  private:
@@ -208,7 +230,92 @@ class page_walk_config {
   unsigned m_num_levels;      // Number of page table levels (default 4 for x86-64)
   unsigned m_level_latency[4]; // Latency for each level access
   bool m_pwc_enabled;         // Page Walk Cache enabled
-  unsigned m_pwc_size;        // PWC entries
+  unsigned m_pwc_size;        // PWC entries (single-level)
+  // Multi-level PWC configuration
+  bool m_pwc_multilevel;      // Multi-level PWC enabled
+  unsigned m_pwc_l1_size;     // L1 PWC size (PML4 level)
+  unsigned m_pwc_l2_size;     // L2 PWC size (PDPT level)
+  unsigned m_pwc_l3_size;     // L3 PWC size (PD level)
+  // Parallel walker configuration
+  bool m_parallel_walkers_enabled;  // Enable parallel page walkers
+  unsigned m_num_walkers;           // Number of concurrent walkers (16)
+  unsigned m_page_walk_queue_size;  // Page walk queue size (128)
+  unsigned m_memory_ports;          // Memory ports for PT access (16)
+};
+
+// Page walk request structure for parallel walker queue
+struct page_walk_request {
+  page_walk_request() {
+    vpn = 0;
+    page_size = PAGE_4KB;
+    total_levels = 4;
+    mf = NULL;
+    enqueue_cycle = 0;
+    priority = 0;
+  }
+
+  new_addr_type vpn;               // Virtual Page Number being walked
+  page_size_t page_size;           // Page size (determines walk depth)
+  unsigned total_levels;           // Total levels to walk (4 for 4KB, 3 for 2MB)
+  mem_fetch *mf;                   // Associated memory fetch
+  unsigned long long enqueue_cycle; // Cycle when enqueued
+  unsigned priority;               // Priority for scheduling (higher = more urgent)
+};
+
+// Page walk queue - manages pending page walk requests
+class page_walk_queue {
+ public:
+  page_walk_queue(unsigned max_size);
+
+  // Queue status queries
+  bool full() const { return m_queue.size() >= m_max_size; }
+  bool empty() const { return m_queue.empty(); }
+  unsigned size() const { return m_queue.size(); }
+  unsigned get_max_size() const { return m_max_size; }
+
+  // Queue operations
+  void enqueue(const page_walk_request &req);
+  page_walk_request dequeue();  // Returns next request (FIFO order)
+
+  // Statistics
+  unsigned long long get_enqueued_count() const { return m_enqueued_count; }
+  unsigned long long get_dequeued_count() const { return m_dequeued_count; }
+  unsigned long long get_queue_full_stalls() const { return m_queue_full_stalls; }
+
+ private:
+  unsigned m_max_size;
+  std::list<page_walk_request> m_queue;
+
+  // Statistics
+  unsigned long long m_enqueued_count;
+  unsigned long long m_dequeued_count;
+  unsigned long long m_queue_full_stalls;
+};
+
+// Memory port arbiter - manages memory ports for page table accesses
+class memory_port_arbiter {
+ public:
+  memory_port_arbiter(unsigned num_ports);
+
+  // Try to reserve a memory port for page table access
+  bool reserve_port();
+
+  // Release a port (called when PT access completes)
+  void release_port();
+
+  // Query port availability
+  bool port_available() const;
+  unsigned get_free_ports() const;
+  unsigned get_occupied_ports() const { return m_occupied_ports; }
+  unsigned get_num_ports() const { return m_num_ports; }
+
+  // Statistics
+  unsigned long long get_port_conflicts() const { return m_port_conflicts; }
+
+ private:
+  unsigned m_num_ports;
+  unsigned m_occupied_ports;
+  unsigned long long m_port_conflicts;  // Count of failed reserve attempts
 };
 
 // Page Walk Cache entry (caches intermediate page table entries)
@@ -219,6 +326,7 @@ struct pwc_entry {
     m_level = 0;
     m_pte_addr = 0;
     m_last_access = 0;
+    m_vpn_mask = 0;
   }
 
   bool m_valid;
@@ -226,6 +334,7 @@ struct pwc_entry {
   unsigned m_level;              // Which PT level this caches (0=PML4, 1=PDPT, 2=PD, 3=PT)
   new_addr_type m_pte_addr;      // Page table entry address
   unsigned long long m_last_access;
+  new_addr_type m_vpn_mask;      // VPN mask for this level (for multi-level PWC)
 };
 
 // Page walk tracker - handles TLB miss page table walks with multi-level support
@@ -234,6 +343,13 @@ class page_walk_tracker {
   page_walk_tracker() {
     m_pwc_enabled = false;
     m_pwc_size = 0;
+    m_parallel_mode_enabled = false;
+    m_walk_queue = NULL;
+    m_memory_arbiter = NULL;
+    m_num_walkers = 1;
+    m_parallel_walks_initiated = 0;
+    m_parallel_walks_completed = 0;
+    m_walker_utilization_cycles = 0;
   }
 
   // Initialize with page walk configuration
@@ -257,6 +373,14 @@ class page_walk_tracker {
   // Add a request to an existing pending walk
   void add_pending_request(new_addr_type vpn, mem_fetch *mf);
 
+  // Parallel walker methods
+  bool initiate_parallel_walk(new_addr_type vpn, mem_fetch *mf,
+                              unsigned long long cycle,
+                              const page_walk_config &config,
+                              page_size_t page_size = PAGE_4KB);
+  bool is_parallel_walker_queue_full() const;
+  unsigned get_num_active_walkers() const;
+
   // Process page walks - returns list of completed VPNs
   std::list<new_addr_type> cycle(unsigned long long current_cycle);
 
@@ -278,6 +402,25 @@ class page_walk_tracker {
     return (level < 4) ? m_level_accesses[level] : 0;
   }
 
+  // Multi-level PWC statistics
+  unsigned long long get_pwc_l1_hits() const { return m_pwc_l1_hits; }
+  unsigned long long get_pwc_l1_misses() const { return m_pwc_l1_misses; }
+  unsigned long long get_pwc_l2_hits() const { return m_pwc_l2_hits; }
+  unsigned long long get_pwc_l2_misses() const { return m_pwc_l2_misses; }
+  unsigned long long get_pwc_l3_hits() const { return m_pwc_l3_hits; }
+  unsigned long long get_pwc_l3_misses() const { return m_pwc_l3_misses; }
+
+  // Parallel walker statistics
+  unsigned long long get_parallel_walks_initiated() const {
+    return m_parallel_walks_initiated;
+  }
+  unsigned long long get_parallel_walks_completed() const {
+    return m_parallel_walks_completed;
+  }
+  unsigned long long get_walker_utilization_cycles() const {
+    return m_walker_utilization_cycles;
+  }
+
  private:
   struct pending_walk {
     new_addr_type vpn;
@@ -294,17 +437,76 @@ class page_walk_tracker {
     unsigned level_latency[4];   // Latency for each level
   };
 
+  // Parallel page walk state - tracks concurrent walks
+  struct parallel_pending_walk {
+    parallel_pending_walk() {
+      vpn = 0;
+      page_size = PAGE_4KB;
+      total_levels = 4;
+      current_level = 0;
+      walker_id = 0;
+      mf = NULL;
+      active = false;
+      for (int i = 0; i < 4; i++) {
+        level_start_cycle[i] = 0;
+        level_complete_cycle[i] = 0;
+        level_port_reserved[i] = false;
+      }
+    }
+
+    new_addr_type vpn;
+    page_size_t page_size;
+    unsigned total_levels;
+    unsigned current_level;           // Current level being processed
+    unsigned walker_id;               // Which walker is processing this
+    mem_fetch *mf;                    // Associated memory fetch
+    bool active;                      // Is this walker slot active?
+
+    // Per-level state
+    unsigned long long level_start_cycle[4];
+    unsigned long long level_complete_cycle[4];
+    bool level_port_reserved[4];      // Port reservation status per level
+  };
+
   std::map<new_addr_type, pending_walk> m_pending_walks;
+
+  // Parallel walker infrastructure
+  bool m_parallel_mode_enabled;
+  page_walk_queue *m_walk_queue;
+  memory_port_arbiter *m_memory_arbiter;
+  std::vector<parallel_pending_walk> m_walker_slots;  // One slot per walker
+  unsigned m_num_walkers;
+
+  // Parallel walker statistics
+  unsigned long long m_parallel_walks_initiated;
+  unsigned long long m_parallel_walks_completed;
+  unsigned long long m_walker_utilization_cycles;  // Sum of cycles with active walkers
 
   // Page Walk Cache
   bool m_pwc_enabled;
   unsigned m_pwc_size;
   std::vector<pwc_entry> m_pwc_entries;
 
+  // Multi-level PWC (per-level caches)
+  std::vector<pwc_entry> m_pwc_l1;  // PML4 (level 0) cache
+  std::vector<pwc_entry> m_pwc_l2;  // PDPT (level 1) cache
+  std::vector<pwc_entry> m_pwc_l3;  // PD (level 2) cache
+
   // Statistics
   unsigned long long m_pwc_hits;
   unsigned long long m_pwc_misses;
   unsigned long long m_level_accesses[4];  // Accesses per PT level
+
+  // Multi-level PWC statistics
+  unsigned long long m_pwc_l1_hits;
+  unsigned long long m_pwc_l1_misses;
+  unsigned long long m_pwc_l2_hits;
+  unsigned long long m_pwc_l2_misses;
+  unsigned long long m_pwc_l3_hits;
+  unsigned long long m_pwc_l3_misses;
+
+  // Helper method to get VPN mask for level-specific PWC lookups
+  new_addr_type get_vpn_mask_for_level(unsigned level) const;
 };
 
 // MSHR (Miss Status Holding Register) table for TLB

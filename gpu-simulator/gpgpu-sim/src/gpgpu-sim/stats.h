@@ -45,6 +45,7 @@ enum tlb_request_status {
   TLB_MISS_PENDING,
   TLB_RESERVATION_FAIL,
   TLB_PORT_BUSY,  // Port contention - all ports occupied
+  TLB_PAGE_WALK_QUEUE_FULL,  // Parallel walker queue full
   TLB_READY,  // Legacy - kept for compatibility
   TLB_PENDING,  // Legacy - kept for compatibility
   NUM_TLB_REQUEST_STATUS

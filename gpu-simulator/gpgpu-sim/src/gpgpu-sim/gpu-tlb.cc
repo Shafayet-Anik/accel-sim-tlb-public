@@ -32,7 +32,7 @@
 const char *tlb_request_status_str(enum tlb_request_status status) {
   static const char *tlb_request_status_str[] = {
       "TLB_HIT", "TLB_MISS", "TLB_MISS_PENDING", "TLB_RESERVATION_FAIL",
-      "TLB_PORT_BUSY", "TLB_READY", "TLB_PENDING"};
+      "TLB_PORT_BUSY", "TLB_PAGE_WALK_QUEUE_FULL", "TLB_READY", "TLB_PENDING"};
 
   assert(status < NUM_TLB_REQUEST_STATUS);
   return tlb_request_status_str[status];
@@ -254,21 +254,53 @@ void page_walk_config::init(const char *config_str) {
   }
 
   // Parse configuration string
-  // Format: <num_levels>:<L0_latency>:<L1_latency>:<L2_latency>:<L3_latency>:<pwc_enabled>:<pwc_size>
-  // Example: "4:20:20:20:20:1:32"
+  // Format (basic): <num_levels>:<L0_latency>:<L1_latency>:<L2_latency>:<L3_latency>:<pwc_enabled>:<pwc_size>
+  // Format (parallel): <num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>
+  // Format (multi-level PWC): <num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>:<pwc_l1>:<pwc_l2>:<pwc_l3>
+  // Example (basic): "4:20:20:20:20:1:32"
+  // Example (parallel): "4:20:20:20:20:1:32:16:128:16"
+  // Example (multi-level PWC): "4:20:20:20:20:1:32:16:128:16:16:16:16"
   unsigned pwc_enabled_int = 0;
-  int ntok = sscanf(config_str, "%u:%u:%u:%u:%u:%u:%u", &m_num_levels,
+  int ntok = sscanf(config_str, "%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u",
+                    &m_num_levels,
                     &m_level_latency[0], &m_level_latency[1],
-                    &m_level_latency[2], &m_level_latency[3], &pwc_enabled_int,
-                    &m_pwc_size);
+                    &m_level_latency[2], &m_level_latency[3],
+                    &pwc_enabled_int,
+                    &m_pwc_size,
+                    &m_num_walkers,
+                    &m_page_walk_queue_size,
+                    &m_memory_ports,
+                    &m_pwc_l1_size,
+                    &m_pwc_l2_size,
+                    &m_pwc_l3_size);
 
-  if (ntok != 7) {
+  if (ntok == 7) {
+    // Basic configuration (backward compatible)
+    m_parallel_walkers_enabled = false;
+    m_pwc_multilevel = false;
+    m_num_walkers = 1;
+    m_page_walk_queue_size = 16;
+    m_memory_ports = 16;
+  } else if (ntok == 10) {
+    // Parallel walker configuration (single-level PWC)
+    m_parallel_walkers_enabled = true;
+    m_pwc_multilevel = false;
+  } else if (ntok == 13) {
+    // Parallel walker configuration with multi-level PWC
+    m_parallel_walkers_enabled = true;
+    m_pwc_multilevel = true;
+  } else {
     fprintf(stderr,
             "Error: Invalid page walk configuration string '%s'\n"
-            "Expected format: "
-            "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_"
-            "size>\n"
-            "Example: 4:20:20:20:20:1:32\n",
+            "Expected format (basic): "
+            "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>\n"
+            "Expected format (parallel): "
+            "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>\n"
+            "Expected format (multi-level PWC): "
+            "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>:<pwc_l1>:<pwc_l2>:<pwc_l3>\n"
+            "Example (basic): 4:20:20:20:20:1:32\n"
+            "Example (parallel): 4:20:20:20:20:1:32:16:128:16\n"
+            "Example (multi-level PWC): 4:20:20:20:20:1:32:16:128:16:16:16:16\n",
             config_str);
     exit(1);
   }
@@ -282,11 +314,94 @@ void page_walk_config::init(const char *config_str) {
   m_pwc_enabled = (pwc_enabled_int != 0);
   m_enabled = true;
 
-  printf(
-      "Page Walk Config: %u levels, latencies [%u, %u, %u, %u], PWC %s (%u "
-      "entries)\n",
-      m_num_levels, m_level_latency[0], m_level_latency[1], m_level_latency[2],
-      m_level_latency[3], m_pwc_enabled ? "enabled" : "disabled", m_pwc_size);
+  if (m_parallel_walkers_enabled) {
+    if (m_pwc_multilevel) {
+      printf(
+          "Page Walk Config: %u levels, latencies [%u, %u, %u, %u], Multi-Level PWC "
+          "(L1=%u, L2=%u, L3=%u), Parallel Walkers %u (queue %u, mem ports %u)\n",
+          m_num_levels, m_level_latency[0], m_level_latency[1], m_level_latency[2],
+          m_level_latency[3], m_pwc_l1_size, m_pwc_l2_size, m_pwc_l3_size,
+          m_num_walkers, m_page_walk_queue_size, m_memory_ports);
+    } else {
+      printf(
+          "Page Walk Config: %u levels, latencies [%u, %u, %u, %u], PWC %s (%u "
+          "entries), Parallel Walkers %u (queue %u, mem ports %u)\n",
+          m_num_levels, m_level_latency[0], m_level_latency[1], m_level_latency[2],
+          m_level_latency[3], m_pwc_enabled ? "enabled" : "disabled", m_pwc_size,
+          m_num_walkers, m_page_walk_queue_size, m_memory_ports);
+    }
+  } else {
+    printf(
+        "Page Walk Config: %u levels, latencies [%u, %u, %u, %u], PWC %s (%u "
+        "entries)\n",
+        m_num_levels, m_level_latency[0], m_level_latency[1], m_level_latency[2],
+        m_level_latency[3], m_pwc_enabled ? "enabled" : "disabled", m_pwc_size);
+  }
+}
+
+// ============================================================================
+// page_walk_queue implementation
+// ============================================================================
+
+page_walk_queue::page_walk_queue(unsigned max_size)
+    : m_max_size(max_size) {
+  m_enqueued_count = 0;
+  m_dequeued_count = 0;
+  m_queue_full_stalls = 0;
+}
+
+void page_walk_queue::enqueue(const page_walk_request &req) {
+  if (full()) {
+    m_queue_full_stalls++;
+    printf("ERROR: page_walk_queue::enqueue() called when queue is full!\n");
+    assert(0);  // Should check full() before calling enqueue()
+  }
+
+  m_queue.push_back(req);
+  m_enqueued_count++;
+}
+
+page_walk_request page_walk_queue::dequeue() {
+  if (empty()) {
+    printf("ERROR: page_walk_queue::dequeue() called when queue is empty!\n");
+    assert(0);  // Should check empty() before calling dequeue()
+  }
+
+  page_walk_request req = m_queue.front();
+  m_queue.pop_front();
+  m_dequeued_count++;
+  return req;
+}
+
+// ============================================================================
+// memory_port_arbiter implementation
+// ============================================================================
+
+memory_port_arbiter::memory_port_arbiter(unsigned num_ports)
+    : m_num_ports(num_ports), m_occupied_ports(0), m_port_conflicts(0) {
+  // Simple counter-based arbiter
+}
+
+bool memory_port_arbiter::reserve_port() {
+  if (m_occupied_ports >= m_num_ports) {
+    m_port_conflicts++;
+    return false;  // All ports busy
+  }
+  m_occupied_ports++;
+  return true;
+}
+
+void memory_port_arbiter::release_port() {
+  assert(m_occupied_ports > 0);
+  m_occupied_ports--;
+}
+
+bool memory_port_arbiter::port_available() const {
+  return m_occupied_ports < m_num_ports;
+}
+
+unsigned memory_port_arbiter::get_free_ports() const {
+  return m_num_ports - m_occupied_ports;
 }
 
 // ============================================================================
@@ -298,15 +413,72 @@ void page_walk_tracker::init(const page_walk_config &config) {
   m_pwc_size = config.get_pwc_size();
 
   if (m_pwc_enabled) {
-    m_pwc_entries.resize(m_pwc_size);
-    for (unsigned i = 0; i < m_pwc_size; i++) {
-      m_pwc_entries[i].m_valid = false;
+    // Check if multi-level PWC is enabled
+    if (config.is_pwc_multilevel()) {
+      // Initialize per-level PWC caches
+      m_pwc_l1.resize(config.get_pwc_l1_size());
+      m_pwc_l2.resize(config.get_pwc_l2_size());
+      m_pwc_l3.resize(config.get_pwc_l3_size());
+
+      for (unsigned i = 0; i < m_pwc_l1.size(); i++) {
+        m_pwc_l1[i].m_valid = false;
+        m_pwc_l1[i].m_level = 0;  // PML4 level
+      }
+      for (unsigned i = 0; i < m_pwc_l2.size(); i++) {
+        m_pwc_l2[i].m_valid = false;
+        m_pwc_l2[i].m_level = 1;  // PDPT level
+      }
+      for (unsigned i = 0; i < m_pwc_l3.size(); i++) {
+        m_pwc_l3[i].m_valid = false;
+        m_pwc_l3[i].m_level = 2;  // PD level
+      }
+
+      printf("Multi-level PWC: L1=%u, L2=%u, L3=%u entries\n",
+             config.get_pwc_l1_size(), config.get_pwc_l2_size(),
+             config.get_pwc_l3_size());
+    } else {
+      // Single-level PWC (legacy mode)
+      m_pwc_entries.resize(m_pwc_size);
+      for (unsigned i = 0; i < m_pwc_size; i++) {
+        m_pwc_entries[i].m_valid = false;
+      }
     }
+  }
+
+  // Initialize parallel walker infrastructure
+  m_parallel_mode_enabled = config.is_parallel_walkers_enabled();
+  if (m_parallel_mode_enabled) {
+    m_num_walkers = config.get_num_walkers();
+    m_walk_queue = new page_walk_queue(config.get_page_walk_queue_size());
+    m_memory_arbiter = new memory_port_arbiter(config.get_memory_ports());
+
+    // Initialize walker slots
+    m_walker_slots.resize(m_num_walkers);
+    for (unsigned i = 0; i < m_num_walkers; i++) {
+      m_walker_slots[i].walker_id = i;
+      m_walker_slots[i].active = false;
+    }
+
+    printf("Parallel Page Walkers: %u walkers, queue size %u, memory ports %u\n",
+           m_num_walkers, config.get_page_walk_queue_size(),
+           config.get_memory_ports());
   }
 
   // Initialize statistics
   m_pwc_hits = 0;
   m_pwc_misses = 0;
+  m_parallel_walks_initiated = 0;
+  m_parallel_walks_completed = 0;
+  m_walker_utilization_cycles = 0;
+
+  // Initialize multi-level PWC statistics
+  m_pwc_l1_hits = 0;
+  m_pwc_l1_misses = 0;
+  m_pwc_l2_hits = 0;
+  m_pwc_l2_misses = 0;
+  m_pwc_l3_hits = 0;
+  m_pwc_l3_misses = 0;
+
   for (unsigned i = 0; i < 4; i++) {
     m_level_accesses[i] = 0;
   }
@@ -386,20 +558,147 @@ void page_walk_tracker::initiate_multilevel_walk(
   m_pending_walks[vpn] = pw;
 }
 
+// Initiate a parallel page walk by enqueuing request
+bool page_walk_tracker::initiate_parallel_walk(
+    new_addr_type vpn, mem_fetch *mf, unsigned long long cycle,
+    const page_walk_config &config, page_size_t page_size) {
+
+  if (!m_parallel_mode_enabled) {
+    // Fall back to sequential mode
+    initiate_multilevel_walk(vpn, mf, cycle, config, page_size);
+    return true;
+  }
+
+  // Check if queue is full
+  if (m_walk_queue->full()) {
+    return false;  // Queue full, cannot enqueue
+  }
+
+  // Create page walk request
+  page_walk_request req;
+  req.vpn = vpn;
+  req.page_size = page_size;
+  req.mf = mf;
+  req.enqueue_cycle = cycle;
+  req.priority = 0;  // Default priority
+
+  // Determine walk depth based on page size
+  if (page_size == PAGE_2MB) {
+    req.total_levels = 3;
+  } else if (page_size == PAGE_1GB) {
+    req.total_levels = 2;
+  } else {
+    req.total_levels = 4;  // Default for 4KB pages
+  }
+
+  // Enqueue the request
+  m_walk_queue->enqueue(req);
+  m_parallel_walks_initiated++;
+
+  return true;
+}
+
+bool page_walk_tracker::is_parallel_walker_queue_full() const {
+  if (!m_parallel_mode_enabled || m_walk_queue == NULL) {
+    return false;
+  }
+  return m_walk_queue->full();
+}
+
+unsigned page_walk_tracker::get_num_active_walkers() const {
+  if (!m_parallel_mode_enabled) {
+    return m_pending_walks.size();
+  }
+
+  unsigned count = 0;
+  for (unsigned i = 0; i < m_walker_slots.size(); i++) {
+    if (m_walker_slots[i].active) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// Helper function to get VPN mask for a given level
+// This masks the VPN bits relevant for hierarchical PWC lookup
+new_addr_type page_walk_tracker::get_vpn_mask_for_level(unsigned level) const {
+  // x86-64 virtual address (48-bit):
+  // [47:39] = PML4 index (9 bits, level 0)
+  // [38:30] = PDPT index  (9 bits, level 1)
+  // [29:21] = PD index    (9 bits, level 2)
+  // [20:12] = PT index    (9 bits, level 3)
+
+  switch (level) {
+    case 0:  // PML4 - use bits [47:39]
+      return 0x0000FF8000000000ULL;  // Mask for PML4 bits
+    case 1:  // PDPT - use bits [47:30]
+      return 0x0000FFFFC0000000ULL;  // Mask for PML4+PDPT bits
+    case 2:  // PD - use bits [47:21]
+      return 0x0000FFFFFFE00000ULL;  // Mask for PML4+PDPT+PD bits
+    case 3:  // PT - use bits [47:12]
+      return 0x0000FFFFFFFFF000ULL;  // Mask for all PT bits
+    default:
+      return 0xFFFFFFFFFFFFFFFFULL;  // Full VPN
+  }
+}
+
 bool page_walk_tracker::pwc_lookup(new_addr_type vpn, unsigned level) {
   if (!m_pwc_enabled) return false;
 
-  // Search PWC for this VPN and level
-  for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
-    if (m_pwc_entries[i].m_valid && m_pwc_entries[i].m_vpn == vpn &&
-        m_pwc_entries[i].m_level == level) {
-      m_pwc_hits++;
-      return true;
-    }
-  }
+  // Check if multi-level PWC is enabled
+  if (!m_pwc_l1.empty() || !m_pwc_l2.empty() || !m_pwc_l3.empty()) {
+    // Multi-level PWC: use level-specific cache
+    new_addr_type masked_vpn = vpn & get_vpn_mask_for_level(level);
 
-  m_pwc_misses++;
-  return false;
+    std::vector<pwc_entry> *cache = NULL;
+    unsigned long long *hits = NULL;
+    unsigned long long *misses = NULL;
+
+    // Select the appropriate cache for this level
+    if (level == 0) {
+      cache = &m_pwc_l1;
+      hits = &m_pwc_l1_hits;
+      misses = &m_pwc_l1_misses;
+    } else if (level == 1) {
+      cache = &m_pwc_l2;
+      hits = &m_pwc_l2_hits;
+      misses = &m_pwc_l2_misses;
+    } else if (level == 2) {
+      cache = &m_pwc_l3;
+      hits = &m_pwc_l3_hits;
+      misses = &m_pwc_l3_misses;
+    } else {
+      // Level 3 (PT) not cached in multi-level PWC
+      m_pwc_misses++;
+      return false;
+    }
+
+    // Search the level-specific cache
+    for (unsigned i = 0; i < cache->size(); i++) {
+      new_addr_type entry_vpn = (*cache)[i].m_vpn & get_vpn_mask_for_level(level);
+      if ((*cache)[i].m_valid && entry_vpn == masked_vpn) {
+        (*hits)++;
+        m_pwc_hits++;  // Also update global counter
+        return true;
+      }
+    }
+
+    (*misses)++;
+    m_pwc_misses++;  // Also update global counter
+    return false;
+  } else {
+    // Single-level PWC (legacy mode)
+    for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
+      if (m_pwc_entries[i].m_valid && m_pwc_entries[i].m_vpn == vpn &&
+          m_pwc_entries[i].m_level == level) {
+        m_pwc_hits++;
+        return true;
+      }
+    }
+
+    m_pwc_misses++;
+    return false;
+  }
 }
 
 void page_walk_tracker::pwc_fill(new_addr_type vpn, unsigned level,
@@ -407,35 +706,181 @@ void page_walk_tracker::pwc_fill(new_addr_type vpn, unsigned level,
                                  unsigned long long cycle) {
   if (!m_pwc_enabled) return;
 
-  // Find LRU entry to evict
-  unsigned lru_idx = 0;
-  unsigned long long oldest_time = m_pwc_entries[0].m_last_access;
-  bool found_invalid = false;
+  // Check if multi-level PWC is enabled
+  if (!m_pwc_l1.empty() || !m_pwc_l2.empty() || !m_pwc_l3.empty()) {
+    // Multi-level PWC: fill level-specific cache
+    std::vector<pwc_entry> *cache = NULL;
 
-  for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
-    if (!m_pwc_entries[i].m_valid) {
-      lru_idx = i;
-      found_invalid = true;
-      break;
+    // Select the appropriate cache for this level
+    if (level == 0) {
+      cache = &m_pwc_l1;
+    } else if (level == 1) {
+      cache = &m_pwc_l2;
+    } else if (level == 2) {
+      cache = &m_pwc_l3;
+    } else {
+      // Level 3 (PT) not cached in multi-level PWC
+      return;
     }
-    if (m_pwc_entries[i].m_last_access < oldest_time) {
-      oldest_time = m_pwc_entries[i].m_last_access;
-      lru_idx = i;
+
+    // Find LRU entry to evict from level-specific cache
+    unsigned lru_idx = 0;
+    unsigned long long oldest_time = ULLONG_MAX;
+    bool found_invalid = false;
+
+    for (unsigned i = 0; i < cache->size(); i++) {
+      if (!(*cache)[i].m_valid) {
+        lru_idx = i;
+        found_invalid = true;
+        break;
+      }
+      if ((*cache)[i].m_last_access < oldest_time) {
+        oldest_time = (*cache)[i].m_last_access;
+        lru_idx = i;
+      }
     }
+
+    // Fill entry with masked VPN for hierarchical lookup
+    new_addr_type vpn_mask = get_vpn_mask_for_level(level);
+    (*cache)[lru_idx].m_valid = true;
+    (*cache)[lru_idx].m_vpn = vpn;
+    (*cache)[lru_idx].m_level = level;
+    (*cache)[lru_idx].m_pte_addr = pte_addr;
+    (*cache)[lru_idx].m_last_access = cycle;
+    (*cache)[lru_idx].m_vpn_mask = vpn_mask;
+  } else {
+    // Single-level PWC (legacy mode)
+    unsigned lru_idx = 0;
+    unsigned long long oldest_time = m_pwc_entries[0].m_last_access;
+    bool found_invalid = false;
+
+    for (unsigned i = 0; i < m_pwc_entries.size(); i++) {
+      if (!m_pwc_entries[i].m_valid) {
+        lru_idx = i;
+        found_invalid = true;
+        break;
+      }
+      if (m_pwc_entries[i].m_last_access < oldest_time) {
+        oldest_time = m_pwc_entries[i].m_last_access;
+        lru_idx = i;
+      }
+    }
+
+    // Fill entry
+    m_pwc_entries[lru_idx].m_valid = true;
+    m_pwc_entries[lru_idx].m_vpn = vpn;
+    m_pwc_entries[lru_idx].m_level = level;
+    m_pwc_entries[lru_idx].m_pte_addr = pte_addr;
+    m_pwc_entries[lru_idx].m_last_access = cycle;
   }
-
-  // Fill entry
-  m_pwc_entries[lru_idx].m_valid = true;
-  m_pwc_entries[lru_idx].m_vpn = vpn;
-  m_pwc_entries[lru_idx].m_level = level;
-  m_pwc_entries[lru_idx].m_pte_addr = pte_addr;
-  m_pwc_entries[lru_idx].m_last_access = cycle;
 }
 
 std::list<new_addr_type> page_walk_tracker::cycle(
     unsigned long long current_cycle) {
   std::list<new_addr_type> completed_vpns;
 
+  // Parallel walker processing
+  if (m_parallel_mode_enabled) {
+    // Step 1: Assign queued requests to idle walker slots
+    while (!m_walk_queue->empty()) {
+      // Find an idle walker slot
+      int idle_slot = -1;
+      for (unsigned i = 0; i < m_walker_slots.size(); i++) {
+        if (!m_walker_slots[i].active) {
+          idle_slot = i;
+          break;
+        }
+      }
+
+      if (idle_slot == -1) {
+        break;  // No idle slots, wait for next cycle
+      }
+
+      // Dequeue request and assign to walker
+      page_walk_request req = m_walk_queue->dequeue();
+      parallel_pending_walk &walker = m_walker_slots[idle_slot];
+
+      walker.vpn = req.vpn;
+      walker.page_size = req.page_size;
+      walker.total_levels = req.total_levels;
+      walker.current_level = 0;
+      walker.mf = req.mf;
+      walker.active = true;
+      walker.walker_id = idle_slot;
+
+      // Initialize level state
+      for (unsigned i = 0; i < 4; i++) {
+        walker.level_start_cycle[i] = 0;
+        walker.level_complete_cycle[i] = 0;
+        walker.level_port_reserved[i] = false;
+      }
+    }
+
+    // Step 2: Process each active walker
+    unsigned active_walkers = 0;
+    for (unsigned i = 0; i < m_walker_slots.size(); i++) {
+      parallel_pending_walk &walker = m_walker_slots[i];
+
+      if (!walker.active) {
+        continue;
+      }
+
+      active_walkers++;
+      unsigned current_level = walker.current_level;
+
+      // Check if current level needs port reservation
+      if (!walker.level_port_reserved[current_level]) {
+        // Try to reserve memory port for this level
+        if (m_memory_arbiter->reserve_port()) {
+          walker.level_port_reserved[current_level] = true;
+          walker.level_start_cycle[current_level] = current_cycle;
+
+          // Determine level latency (from config)
+          unsigned level_latency = 20;  // Default 20 cycles per level
+          walker.level_complete_cycle[current_level] =
+              current_cycle + level_latency;
+
+          m_level_accesses[current_level]++;
+        } else {
+          // Port busy, wait for next cycle
+          continue;
+        }
+      }
+
+      // Check if current level is complete
+      if (walker.level_complete_cycle[current_level] <= current_cycle) {
+        // Release memory port
+        if (walker.level_port_reserved[current_level]) {
+          m_memory_arbiter->release_port();
+          walker.level_port_reserved[current_level] = false;
+        }
+
+        // Move to next level or complete
+        walker.current_level++;
+
+        if (walker.current_level >= walker.total_levels) {
+          // Walk completed
+          completed_vpns.push_back(walker.vpn);
+
+          // Add mf to a completion map for retrieval
+          if (walker.mf != NULL) {
+            m_pending_walks[walker.vpn].waiting_requests.push_back(walker.mf);
+          }
+
+          // Mark walker as idle
+          walker.active = false;
+          m_parallel_walks_completed++;
+        }
+      }
+    }
+
+    // Track utilization
+    if (active_walkers > 0) {
+      m_walker_utilization_cycles++;
+    }
+  }
+
+  // Sequential walker processing (legacy/fallback)
   for (auto it = m_pending_walks.begin(); it != m_pending_walks.end();) {
     pending_walk &pw = it->second;
 
@@ -745,12 +1190,27 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_mshrs->add(vpn, mf);
       m_miss_count++;
 
-      // Initiate page walk
+      // Initiate page walk (parallel if enabled, otherwise sequential)
       if (m_page_walk_config.is_enabled()) {
-        m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                      m_page_walk_config,
-                                                      m_config.get_page_size_type());
+        if (m_page_walk_config.is_parallel_walkers_enabled()) {
+          // Try parallel walk
+          bool success = m_page_walk_tracker.initiate_parallel_walk(
+              vpn, mf, cycle, m_page_walk_config,
+              m_config.get_page_size_type());
+          if (!success) {
+            // Queue full, return stall status
+            m_stall_count++;
+            update_stats(false, false, true);
+            return TLB_PAGE_WALK_QUEUE_FULL;
+          }
+        } else {
+          // Sequential multi-level walk
+          m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
+                                                        m_page_walk_config,
+                                                        m_config.get_page_size_type());
+        }
       } else {
+        // Legacy single-level walk
         m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
                                            m_config.get_miss_penalty());
       }
@@ -781,12 +1241,27 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // New TLB MISS - initiate page walk
     m_miss_count++;
 
-    // Use multi-level page walk if configured, otherwise use simple walk
+    // Initiate page walk (parallel if enabled, otherwise sequential)
     if (m_page_walk_config.is_enabled()) {
-      m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                    m_page_walk_config,
-                                                    m_config.get_page_size_type());
+      if (m_page_walk_config.is_parallel_walkers_enabled()) {
+        // Try parallel walk
+        bool success = m_page_walk_tracker.initiate_parallel_walk(
+            vpn, mf, cycle, m_page_walk_config,
+            m_config.get_page_size_type());
+        if (!success) {
+          // Queue full, return stall status
+          m_stall_count++;
+          update_stats(false, false, true);
+          return TLB_PAGE_WALK_QUEUE_FULL;
+        }
+      } else {
+        // Sequential multi-level walk
+        m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
+                                                      m_page_walk_config,
+                                                      m_config.get_page_size_type());
+      }
     } else {
+      // Legacy single-level walk
       m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
                                          m_config.get_miss_penalty());
     }
@@ -985,19 +1460,120 @@ void tlb_tag_array::print(FILE *fp) const {
 
     if (m_page_walk_config.is_pwc_enabled()) {
       fprintf(fp, "\nPage Walk Cache (PWC) Statistics:\n");
-      fprintf(fp, "  PWC Size:   %u entries\n",
-              m_page_walk_config.get_pwc_size());
-      fprintf(fp, "  PWC Hits:   %llu\n", m_page_walk_tracker.get_pwc_hits());
-      fprintf(fp, "  PWC Misses: %llu\n",
-              m_page_walk_tracker.get_pwc_misses());
-      unsigned long long total_pwc_accesses =
-          m_page_walk_tracker.get_pwc_hits() +
-          m_page_walk_tracker.get_pwc_misses();
-      if (total_pwc_accesses > 0) {
-        float pwc_hit_rate =
-            (float)m_page_walk_tracker.get_pwc_hits() / (float)total_pwc_accesses;
-        fprintf(fp, "  PWC Hit Rate: %.4f (%.2f%%)\n", pwc_hit_rate,
-                pwc_hit_rate * 100.0f);
+
+      // Check if multi-level PWC is enabled
+      if (m_page_walk_config.is_pwc_multilevel()) {
+        // Multi-level PWC statistics
+        fprintf(fp, "  PWC Type:   Multi-Level (L1/L2/L3)\n");
+        fprintf(fp, "  L1 PWC (PML4): %u entries\n",
+                m_page_walk_config.get_pwc_l1_size());
+        fprintf(fp, "    L1 Hits:     %llu\n",
+                m_page_walk_tracker.get_pwc_l1_hits());
+        fprintf(fp, "    L1 Misses:   %llu\n",
+                m_page_walk_tracker.get_pwc_l1_misses());
+        unsigned long long l1_total = m_page_walk_tracker.get_pwc_l1_hits() +
+                                      m_page_walk_tracker.get_pwc_l1_misses();
+        if (l1_total > 0) {
+          float l1_hit_rate = (float)m_page_walk_tracker.get_pwc_l1_hits() /
+                              (float)l1_total;
+          fprintf(fp, "    L1 Hit Rate: %.4f (%.2f%%)\n", l1_hit_rate,
+                  l1_hit_rate * 100.0f);
+        }
+
+        fprintf(fp, "  L2 PWC (PDPT): %u entries\n",
+                m_page_walk_config.get_pwc_l2_size());
+        fprintf(fp, "    L2 Hits:     %llu\n",
+                m_page_walk_tracker.get_pwc_l2_hits());
+        fprintf(fp, "    L2 Misses:   %llu\n",
+                m_page_walk_tracker.get_pwc_l2_misses());
+        unsigned long long l2_total = m_page_walk_tracker.get_pwc_l2_hits() +
+                                      m_page_walk_tracker.get_pwc_l2_misses();
+        if (l2_total > 0) {
+          float l2_hit_rate = (float)m_page_walk_tracker.get_pwc_l2_hits() /
+                              (float)l2_total;
+          fprintf(fp, "    L2 Hit Rate: %.4f (%.2f%%)\n", l2_hit_rate,
+                  l2_hit_rate * 100.0f);
+        }
+
+        fprintf(fp, "  L3 PWC (PD):   %u entries\n",
+                m_page_walk_config.get_pwc_l3_size());
+        fprintf(fp, "    L3 Hits:     %llu\n",
+                m_page_walk_tracker.get_pwc_l3_hits());
+        fprintf(fp, "    L3 Misses:   %llu\n",
+                m_page_walk_tracker.get_pwc_l3_misses());
+        unsigned long long l3_total = m_page_walk_tracker.get_pwc_l3_hits() +
+                                      m_page_walk_tracker.get_pwc_l3_misses();
+        if (l3_total > 0) {
+          float l3_hit_rate = (float)m_page_walk_tracker.get_pwc_l3_hits() /
+                              (float)l3_total;
+          fprintf(fp, "    L3 Hit Rate: %.4f (%.2f%%)\n", l3_hit_rate,
+                  l3_hit_rate * 100.0f);
+        }
+
+        // Overall multi-level PWC statistics
+        fprintf(fp, "  Total PWC Hits:   %llu\n",
+                m_page_walk_tracker.get_pwc_hits());
+        fprintf(fp, "  Total PWC Misses: %llu\n",
+                m_page_walk_tracker.get_pwc_misses());
+        unsigned long long total_pwc_accesses =
+            m_page_walk_tracker.get_pwc_hits() +
+            m_page_walk_tracker.get_pwc_misses();
+        if (total_pwc_accesses > 0) {
+          float overall_hit_rate =
+              (float)m_page_walk_tracker.get_pwc_hits() / (float)total_pwc_accesses;
+          fprintf(fp, "  Overall Hit Rate: %.4f (%.2f%%)\n", overall_hit_rate,
+                  overall_hit_rate * 100.0f);
+        }
+      } else {
+        // Single-level PWC statistics (legacy mode)
+        fprintf(fp, "  PWC Type:   Single-Level\n");
+        fprintf(fp, "  PWC Size:   %u entries\n",
+                m_page_walk_config.get_pwc_size());
+        fprintf(fp, "  PWC Hits:   %llu\n", m_page_walk_tracker.get_pwc_hits());
+        fprintf(fp, "  PWC Misses: %llu\n",
+                m_page_walk_tracker.get_pwc_misses());
+        unsigned long long total_pwc_accesses =
+            m_page_walk_tracker.get_pwc_hits() +
+            m_page_walk_tracker.get_pwc_misses();
+        if (total_pwc_accesses > 0) {
+          float pwc_hit_rate =
+              (float)m_page_walk_tracker.get_pwc_hits() / (float)total_pwc_accesses;
+          fprintf(fp, "  PWC Hit Rate: %.4f (%.2f%%)\n", pwc_hit_rate,
+                  pwc_hit_rate * 100.0f);
+        }
+      }
+    }
+
+    // Print parallel walker statistics if enabled
+    if (m_page_walk_config.is_parallel_walkers_enabled()) {
+      fprintf(fp, "\n--- Parallel Page Walker Statistics ---\n");
+      fprintf(fp, "Num Walkers:           %u\n",
+              m_page_walk_config.get_num_walkers());
+      fprintf(fp, "Queue Size:            %u\n",
+              m_page_walk_config.get_page_walk_queue_size());
+      fprintf(fp, "Memory Ports:          %u\n",
+              m_page_walk_config.get_memory_ports());
+      fprintf(fp, "Walks Initiated:       %llu\n",
+              m_page_walk_tracker.get_parallel_walks_initiated());
+      fprintf(fp, "Walks Completed:       %llu\n",
+              m_page_walk_tracker.get_parallel_walks_completed());
+      fprintf(fp, "Active Walkers:        %u\n",
+              m_page_walk_tracker.get_num_active_walkers());
+
+      // Walker utilization
+      if (m_current_cycle > 0) {
+        float utilization =
+            (float)m_page_walk_tracker.get_walker_utilization_cycles() /
+            (float)m_current_cycle;
+        fprintf(fp, "Walker Utilization:    %.4f (%.2f%%)\n",
+                utilization, utilization * 100.0f);
+      }
+
+      // Average walkers active (when any walker is active)
+      if (m_page_walk_tracker.get_walker_utilization_cycles() > 0) {
+        float avg_active = (float)m_page_walk_tracker.get_parallel_walks_completed() /
+                          (float)m_page_walk_tracker.get_walker_utilization_cycles();
+        fprintf(fp, "Avg Active Walkers:    %.2f\n", avg_active);
       }
     }
   }
