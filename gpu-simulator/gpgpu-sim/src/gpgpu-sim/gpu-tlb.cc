@@ -830,29 +830,51 @@ std::list<new_addr_type> page_walk_tracker::cycle(
 
       // Check if current level needs port reservation
       if (!walker.level_port_reserved[current_level]) {
-        // Try to reserve memory port for this level
-        if (m_memory_arbiter->reserve_port()) {
-          walker.level_port_reserved[current_level] = true;
+        // PHASE 5 INTEGRATION: Check PWC first before accessing memory
+        bool pwc_hit = false;
+        if (m_pwc_enabled) {
+          pwc_hit = pwc_lookup(walker.vpn, current_level);
+        }
+
+        if (pwc_hit) {
+          // PWC HIT: Skip memory access, mark level as instantly complete
           walker.level_start_cycle[current_level] = current_cycle;
-
-          // Determine level latency (from config)
-          unsigned level_latency = 20;  // Default 20 cycles per level
-          walker.level_complete_cycle[current_level] =
-              current_cycle + level_latency;
-
-          m_level_accesses[current_level]++;
+          walker.level_complete_cycle[current_level] = current_cycle;  // Instant completion
+          walker.level_port_reserved[current_level] = false;  // No port needed
+          // Note: m_level_accesses NOT incremented for PWC hits
+          // Continue to level completion check below
         } else {
-          // Port busy, wait for next cycle
-          continue;
+          // PWC MISS: Need to access memory for this level
+          // Try to reserve memory port for this level
+          if (m_memory_arbiter->reserve_port()) {
+            walker.level_port_reserved[current_level] = true;
+            walker.level_start_cycle[current_level] = current_cycle;
+
+            // Determine level latency (from config)
+            unsigned level_latency = 20;  // Default 20 cycles per level
+            walker.level_complete_cycle[current_level] =
+                current_cycle + level_latency;
+
+            m_level_accesses[current_level]++;
+          } else {
+            // Port busy, wait for next cycle
+            continue;
+          }
         }
       }
 
       // Check if current level is complete
       if (walker.level_complete_cycle[current_level] <= current_cycle) {
-        // Release memory port
+        // Release memory port (if it was reserved)
         if (walker.level_port_reserved[current_level]) {
           m_memory_arbiter->release_port();
           walker.level_port_reserved[current_level] = false;
+        }
+
+        // PHASE 5 INTEGRATION: Fill PWC for this completed level
+        if (m_pwc_enabled && current_level < 3) {
+          // Fill PWC with this level's entry (excluding PT level 3)
+          pwc_fill(walker.vpn, current_level, 0, current_cycle);
         }
 
         // Move to next level or complete
