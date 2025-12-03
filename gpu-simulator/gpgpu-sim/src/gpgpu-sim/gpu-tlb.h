@@ -102,6 +102,10 @@ class tlb_config {
     m_num_ways = 0;
     m_num_sets = 1;
     m_fully_associative = true;
+    // Port configuration (default: unlimited ports - no contention)
+    m_num_ports = UINT_MAX;
+    m_port_latency = 1;
+    m_port_modeling_enabled = false;
   }
 
   void init(char *config);
@@ -130,6 +134,11 @@ class tlb_config {
   unsigned get_num_sets() const { return m_num_sets; }
   bool is_fully_associative() const { return m_fully_associative; }
 
+  // Port accessors
+  unsigned get_num_ports() const { return m_num_ports; }
+  unsigned get_port_latency() const { return m_port_latency; }
+  bool is_port_modeling_enabled() const { return m_port_modeling_enabled; }
+
   char *m_config_string;
 
  private:
@@ -154,6 +163,10 @@ class tlb_config {
   unsigned m_num_ways;               // Ways per set (associativity)
   unsigned m_num_sets;               // Number of sets
   bool m_fully_associative;          // True if num_sets == 1
+  // Port configuration
+  unsigned m_num_ports;              // Number of parallel lookup ports
+  unsigned m_port_latency;           // Cycles port remains occupied
+  bool m_port_modeling_enabled;      // Whether to model port contention
 };
 
 // Page walk configuration for multi-level page tables
@@ -340,6 +353,32 @@ class tlb_mshr_table {
   std::list<new_addr_type> m_current_response;  // Ready VPNs
 };
 
+// TLB bandwidth/port management
+class tlb_bandwidth_management {
+ public:
+  tlb_bandwidth_management(const tlb_config &config);
+
+  // Try to reserve a lookup port
+  bool reserve_port();
+
+  // Called each cycle to free up ports
+  void replenish();
+
+  // Query port availability
+  bool port_available() const;
+  unsigned get_free_ports() const;
+  unsigned get_occupied_ports() const { return m_occupied_ports; }
+
+ private:
+  const tlb_config &m_config;
+  unsigned m_occupied_ports;  // Number of currently busy ports
+
+  struct port_reservation {
+    unsigned cycles_remaining;
+  };
+  std::vector<port_reservation> m_ports;
+};
+
 // Main TLB class
 class tlb_tag_array {
  public:
@@ -449,6 +488,9 @@ class tlb_tag_array {
   // MSHR table for concurrent TLB misses
   tlb_mshr_table *m_mshrs;
 
+  // Bandwidth/port management
+  tlb_bandwidth_management *m_bandwidth_mgmt;
+
   // Lookup latency queue (for pipelined access)
   std::list<mem_fetch *> m_lookup_queue;
   unsigned m_lookup_latency_remaining;
@@ -467,6 +509,8 @@ class tlb_tag_array {
   unsigned long long m_mshr_hits;
   unsigned long long m_mshr_merge_fail;
   unsigned long long m_mshr_alloc_fail;
+  // Port contention statistics
+  unsigned long long m_port_stalls;
 
   // Current cycle
   unsigned long long m_current_cycle;

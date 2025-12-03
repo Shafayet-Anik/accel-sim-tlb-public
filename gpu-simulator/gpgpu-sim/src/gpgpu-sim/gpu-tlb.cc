@@ -31,7 +31,8 @@
 // Helper function to convert status to string
 const char *tlb_request_status_str(enum tlb_request_status status) {
   static const char *tlb_request_status_str[] = {
-      "TLB_HIT", "TLB_MISS", "TLB_MISS_PENDING", "TLB_RESERVATION_FAIL"};
+      "TLB_HIT", "TLB_MISS", "TLB_MISS_PENDING", "TLB_RESERVATION_FAIL",
+      "TLB_PORT_BUSY", "TLB_READY", "TLB_PENDING"};
 
   assert(status < NUM_TLB_REQUEST_STATUS);
   return tlb_request_status_str[status];
@@ -99,13 +100,14 @@ void tlb_config::init(char *config) {
   m_config_string = config;
 
   // Parse configuration string
-  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>]]
+  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>]]]
   // Example: "64:4:1:100" (no MSHR, fully assoc)
   //          "64:4:1:100:16:4" (with MSHR, fully assoc)
   //          "1024:4:5:80:128:8:16" (with MSHR, 16-way set-assoc)
-  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
+  //          "1024:4:5:80:128:8:16:16" (with MSHR, 16-way set-assoc, 16 ports)
+  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
                     &m_lookup_latency, &m_miss_penalty, &m_mshr_entries, &m_mshr_max_merge,
-                    &m_num_ways);
+                    &m_num_ways, &m_num_ports);
 
   if (ntok == 4) {
     // Backward compatibility: no MSHR, fully associative
@@ -146,14 +148,46 @@ void tlb_config::init(char *config) {
 
     m_num_sets = m_num_entries / m_num_ways;
     m_fully_associative = (m_num_sets == 1);
+    // Default: unlimited ports (no contention modeling)
+    m_port_modeling_enabled = false;
+  } else if (ntok == 8) {
+    // MSHR enabled, set-associative, with port modeling
+    m_mshr_enabled = true;
+    if (m_mshr_entries == 0 || m_mshr_max_merge == 0) {
+      fprintf(stderr, "Error: MSHR entries and max_merge must be > 0\n");
+      exit_parse_error();
+    }
+
+    // Validate set-associative parameters
+    if (m_num_ways == 0) {
+      fprintf(stderr, "Error: Associativity (num_ways) must be > 0\n");
+      exit_parse_error();
+    }
+    if (m_num_entries % m_num_ways != 0) {
+      fprintf(stderr, "Error: num_entries (%u) must be divisible by associativity (%u)\n",
+              m_num_entries, m_num_ways);
+      exit_parse_error();
+    }
+
+    m_num_sets = m_num_entries / m_num_ways;
+    m_fully_associative = (m_num_sets == 1);
+
+    // Validate and enable port modeling
+    if (m_num_ports == 0) {
+      fprintf(stderr, "Error: Number of ports must be > 0\n");
+      exit_parse_error();
+    }
+    m_port_modeling_enabled = true;
+    m_port_latency = 1;  // Port occupied for 1 cycle per access
   } else {
     fprintf(stderr,
             "Error: Invalid TLB configuration string '%s'\n"
             "Expected format: "
-            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>]]\n"
+            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>]]]\n"
             "Example: 64:4:1:100 (fully assoc, no MSHR)\n"
             "         64:4:1:100:16:4 (fully assoc, with MSHR)\n"
-            "         1024:4:5:80:128:8:16 (16-way set-assoc, with MSHR)\n",
+            "         1024:4:5:80:128:8:16 (16-way set-assoc, with MSHR)\n"
+            "         1024:4:5:80:128:8:16:16 (16-way set-assoc, with MSHR, 16 ports)\n",
             config);
     exit_parse_error();
   }
@@ -478,6 +512,72 @@ std::list<mem_fetch *> page_walk_tracker::get_waiting_requests(
 }
 
 // ============================================================================
+// tlb_bandwidth_management implementation
+// ============================================================================
+
+tlb_bandwidth_management::tlb_bandwidth_management(const tlb_config &config)
+    : m_config(config), m_occupied_ports(0) {
+  if (m_config.is_port_modeling_enabled()) {
+    m_ports.resize(m_config.get_num_ports());
+    for (unsigned i = 0; i < m_ports.size(); i++) {
+      m_ports[i].cycles_remaining = 0;
+    }
+  }
+}
+
+bool tlb_bandwidth_management::reserve_port() {
+  if (!m_config.is_port_modeling_enabled()) {
+    return true;  // Unlimited ports - always available
+  }
+
+  if (m_occupied_ports >= m_config.get_num_ports()) {
+    return false;  // All ports busy
+  }
+
+  // Find free port
+  for (unsigned i = 0; i < m_ports.size(); i++) {
+    if (m_ports[i].cycles_remaining == 0) {
+      m_ports[i].cycles_remaining = m_config.get_port_latency();
+      m_occupied_ports++;
+      return true;
+    }
+  }
+
+  // Should never reach here if m_occupied_ports < m_num_ports
+  assert(0);
+  return false;
+}
+
+void tlb_bandwidth_management::replenish() {
+  if (!m_config.is_port_modeling_enabled()) {
+    return;  // No port modeling - nothing to replenish
+  }
+
+  for (unsigned i = 0; i < m_ports.size(); i++) {
+    if (m_ports[i].cycles_remaining > 0) {
+      m_ports[i].cycles_remaining--;
+      if (m_ports[i].cycles_remaining == 0) {
+        m_occupied_ports--;
+      }
+    }
+  }
+}
+
+bool tlb_bandwidth_management::port_available() const {
+  if (!m_config.is_port_modeling_enabled()) {
+    return true;  // Unlimited ports - always available
+  }
+  return m_occupied_ports < m_config.get_num_ports();
+}
+
+unsigned tlb_bandwidth_management::get_free_ports() const {
+  if (!m_config.is_port_modeling_enabled()) {
+    return UINT_MAX;  // Unlimited ports
+  }
+  return m_config.get_num_ports() - m_occupied_ports;
+}
+
+// ============================================================================
 // tlb_tag_array implementation
 // ============================================================================
 
@@ -501,6 +601,13 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
     m_mshrs = NULL;
   }
 
+  // Initialize bandwidth management if port modeling is enabled
+  if (m_config.is_port_modeling_enabled()) {
+    m_bandwidth_mgmt = new tlb_bandwidth_management(m_config);
+  } else {
+    m_bandwidth_mgmt = NULL;
+  }
+
   // Initialize statistics
   m_access_count = 0;
   m_hit_count = 0;
@@ -510,6 +617,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mshr_hits = 0;
   m_mshr_merge_fail = 0;
   m_mshr_alloc_fail = 0;
+  m_port_stalls = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
 
@@ -539,6 +647,12 @@ tlb_tag_array::~tlb_tag_array() {
     delete m_mshrs;
     m_mshrs = NULL;
   }
+
+  // Cleanup bandwidth management
+  if (m_bandwidth_mgmt) {
+    delete m_bandwidth_mgmt;
+    m_bandwidth_mgmt = NULL;
+  }
 }
 
 enum tlb_request_status tlb_tag_array::probe(new_addr_type vaddr) const {
@@ -564,6 +678,18 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
   new_addr_type vpn = get_vpn(vaddr);
+
+  // Step 0: Check port availability (before any TLB access)
+  if (m_bandwidth_mgmt && !m_bandwidth_mgmt->port_available()) {
+    m_port_stalls++;
+    return TLB_PORT_BUSY;  // Port contention - retry later
+  }
+
+  // Reserve a port for this access
+  if (m_bandwidth_mgmt) {
+    bool reserved = m_bandwidth_mgmt->reserve_port();
+    assert(reserved);  // Should always succeed after port_available() check
+  }
 
   // Update access count
   m_access_count++;
@@ -731,6 +857,11 @@ void tlb_tag_array::fill_from_l2(new_addr_type vpn, new_addr_type ppn,
 void tlb_tag_array::cycle(unsigned long long current_cycle) {
   m_current_cycle = current_cycle;
 
+  // Replenish TLB port bandwidth
+  if (m_bandwidth_mgmt) {
+    m_bandwidth_mgmt->replenish();
+  }
+
   // Process page walks
   std::list<new_addr_type> completed_vpns =
       m_page_walk_tracker.cycle(current_cycle);
@@ -812,6 +943,25 @@ void tlb_tag_array::print(FILE *fp) const {
           m_config.get_page_size_KB(), m_config.get_page_size_bytes());
   fprintf(fp, "Lookup Latency:  %u cycles\n", m_config.get_lookup_latency());
   fprintf(fp, "Miss Penalty:    %u cycles\n", m_config.get_miss_penalty());
+
+  // Print port configuration and statistics if enabled
+  if (m_config.is_port_modeling_enabled()) {
+    fprintf(fp, "\n--- Port Configuration ---\n");
+    fprintf(fp, "Num Ports:       %u\n", m_config.get_num_ports());
+    fprintf(fp, "Port Latency:    %u cycle(s)\n", m_config.get_port_latency());
+    fprintf(fp, "Port Stalls:     %llu\n", m_port_stalls);
+
+    if (m_access_count > 0) {
+      float port_stall_rate = (float)m_port_stalls / (float)m_access_count;
+      fprintf(fp, "Port Stall Rate: %.4f (%.2f%%)\n", port_stall_rate,
+              port_stall_rate * 100.0f);
+    }
+
+    if (m_bandwidth_mgmt) {
+      fprintf(fp, "Current Free Ports: %u / %u\n",
+              m_bandwidth_mgmt->get_free_ports(), m_config.get_num_ports());
+    }
+  }
 
   // Print multi-level page walk statistics if enabled
   if (m_page_walk_config.is_enabled()) {
