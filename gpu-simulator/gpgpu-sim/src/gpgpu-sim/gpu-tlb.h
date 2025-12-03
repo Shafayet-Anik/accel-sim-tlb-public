@@ -1,0 +1,721 @@
+// Copyright (c) 2025, Accel-Sim Project
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice,
+// this
+//    list of conditions and the following disclaimer;
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution;
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#ifndef GPU_TLB_H
+#define GPU_TLB_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <list>
+#include <map>
+#include <vector>
+#include "../abstract_hardware_model.h"
+#include "mem_fetch.h"
+#include "stats.h"
+
+// Forward declarations
+class shader_core_stats;
+
+// TLB request status is defined in stats.h
+
+// TLB replacement policy
+enum tlb_replacement_policy_t { TLB_LRU, TLB_FIFO };
+
+// Page size types
+enum page_size_t {
+  PAGE_4KB = 0,   // 12-bit offset, 4096 bytes
+  PAGE_2MB = 1,   // 21-bit offset, 2097152 bytes
+  PAGE_1GB = 2    // 30-bit offset (future support)
+};
+
+// Page size information
+struct page_size_info {
+  page_size_t type;
+  unsigned size_KB;           // Size in kilobytes
+  unsigned size_bytes;        // Size in bytes
+  unsigned offset_bits;       // Number of bits for page offset
+  new_addr_type offset_mask;  // Mask for extracting page offset
+  const char *name;           // Human-readable name
+};
+
+const char *tlb_request_status_str(enum tlb_request_status status);
+const char *page_size_str(page_size_t ps);
+page_size_info get_page_size_info(page_size_t ps);
+
+// TLB entry structure
+struct tlb_entry {
+  tlb_entry() {
+    m_valid = false;
+    m_vpn = 0;
+    m_ppn = 0;
+    m_last_access_time = 0;
+  }
+
+  bool m_valid;
+  new_addr_type m_vpn;           // Virtual Page Number
+  new_addr_type m_ppn;           // Physical Page Number
+  unsigned long long m_last_access_time;  // For LRU replacement
+};
+
+// TLB configuration class
+class tlb_config {
+ public:
+  tlb_config() {
+    m_valid = false;
+    m_disabled = false;
+    m_config_string = NULL;
+    m_num_entries = 0;
+    m_page_size_KB = 4;
+    m_page_size_bytes = 4096;
+    m_page_size_type = PAGE_4KB;
+    m_page_offset_bits = 12;
+    m_page_offset_mask = 0xFFF;
+    m_lookup_latency = 1;
+    m_miss_penalty = 100;
+    m_replacement_policy = TLB_LRU;
+    m_mshr_enabled = false;
+    m_mshr_entries = 0;
+    m_mshr_max_merge = 0;
+    // Set-associative configuration (default: fully associative)
+    m_num_ways = 0;
+    m_num_sets = 1;
+    m_fully_associative = true;
+    // Port configuration (default: unlimited ports - no contention)
+    m_num_ports = UINT_MAX;
+    m_port_latency = 1;
+    m_port_modeling_enabled = false;
+  }
+
+  void init(char *config);
+
+  bool disabled() const {
+    // TLB is disabled if explicitly disabled OR if not initialized
+    return m_disabled || !m_valid;
+  }
+  unsigned get_num_entries() const { return m_num_entries; }
+  unsigned get_page_size_KB() const { return m_page_size_KB; }
+  unsigned get_page_size_bytes() const { return m_page_size_bytes; }
+  page_size_t get_page_size_type() const { return m_page_size_type; }
+  unsigned get_page_offset_bits() const { return m_page_offset_bits; }
+  new_addr_type get_page_offset_mask() const { return m_page_offset_mask; }
+  unsigned get_lookup_latency() const { return m_lookup_latency; }
+  unsigned get_miss_penalty() const { return m_miss_penalty; }
+  tlb_replacement_policy_t get_replacement_policy() const {
+    return m_replacement_policy;
+  }
+  bool mshr_enabled() const { return m_mshr_enabled; }
+  unsigned get_mshr_entries() const { return m_mshr_entries; }
+  unsigned get_mshr_max_merge() const { return m_mshr_max_merge; }
+
+  // Set-associative accessors
+  unsigned get_num_ways() const { return m_num_ways; }
+  unsigned get_num_sets() const { return m_num_sets; }
+  bool is_fully_associative() const { return m_fully_associative; }
+
+  // Port accessors
+  unsigned get_num_ports() const { return m_num_ports; }
+  unsigned get_port_latency() const { return m_port_latency; }
+  bool is_port_modeling_enabled() const { return m_port_modeling_enabled; }
+
+  char *m_config_string;
+
+ private:
+  void exit_parse_error();
+
+  bool m_valid;
+  bool m_disabled;
+  unsigned m_num_entries;
+  unsigned m_page_size_KB;
+  unsigned m_page_size_bytes;
+  page_size_t m_page_size_type;
+  unsigned m_page_offset_bits;       // Number of bits for page offset (12 for 4KB, 21 for 2MB)
+  new_addr_type m_page_offset_mask;  // Mask for extracting offset (0xFFF for 4KB, 0x1FFFFF for 2MB)
+  unsigned m_lookup_latency;
+  unsigned m_miss_penalty;
+  tlb_replacement_policy_t m_replacement_policy;
+  // MSHR (Miss Status Holding Register) configuration
+  bool m_mshr_enabled;               // Whether MSHR is enabled
+  unsigned m_mshr_entries;           // Max concurrent TLB misses (16 for L1, 128 for L2)
+  unsigned m_mshr_max_merge;         // Max requests per MSHR entry (4 typical)
+  // Set-associative configuration
+  unsigned m_num_ways;               // Ways per set (associativity)
+  unsigned m_num_sets;               // Number of sets
+  bool m_fully_associative;          // True if num_sets == 1
+  // Port configuration
+  unsigned m_num_ports;              // Number of parallel lookup ports
+  unsigned m_port_latency;           // Cycles port remains occupied
+  bool m_port_modeling_enabled;      // Whether to model port contention
+};
+
+// Page walk configuration for multi-level page tables
+class page_walk_config {
+ public:
+  page_walk_config() {
+    m_config_string = NULL;
+    m_enabled = false;
+    m_num_levels = 4;  // x86-64 4-level page table
+    m_level_latency[0] = 20;  // PML4
+    m_level_latency[1] = 20;  // PDPT
+    m_level_latency[2] = 20;  // PD
+    m_level_latency[3] = 20;  // PT
+    m_pwc_enabled = false;
+    m_pwc_size = 32;  // Page Walk Cache size
+    // Multi-level PWC configuration (default: single-level)
+    m_pwc_multilevel = false;
+    m_pwc_l1_size = 16;  // PML4 level cache
+    m_pwc_l2_size = 16;  // PDPT level cache
+    m_pwc_l3_size = 16;  // PD level cache
+    // Parallel walker configuration (default: sequential mode)
+    m_parallel_walkers_enabled = false;
+    m_num_walkers = 1;           // Sequential by default
+    m_page_walk_queue_size = 16; // Small queue for sequential mode
+    m_memory_ports = 16;         // Memory ports for PT access
+  }
+
+  void init(const char *config_str);
+
+  bool is_enabled() const { return m_enabled; }
+  unsigned get_num_levels() const { return m_num_levels; }
+  unsigned get_level_latency(unsigned level) const {
+    return (level < 4) ? m_level_latency[level] : 0;
+  }
+  unsigned get_total_latency() const {
+    unsigned total = 0;
+    for (unsigned i = 0; i < m_num_levels; i++) {
+      total += m_level_latency[i];
+    }
+    return total;
+  }
+  bool is_pwc_enabled() const { return m_pwc_enabled; }
+  unsigned get_pwc_size() const { return m_pwc_size; }
+
+  // Multi-level PWC accessors
+  bool is_pwc_multilevel() const { return m_pwc_multilevel; }
+  unsigned get_pwc_l1_size() const { return m_pwc_l1_size; }
+  unsigned get_pwc_l2_size() const { return m_pwc_l2_size; }
+  unsigned get_pwc_l3_size() const { return m_pwc_l3_size; }
+
+  // Parallel walker accessors
+  bool is_parallel_walkers_enabled() const { return m_parallel_walkers_enabled; }
+  unsigned get_num_walkers() const { return m_num_walkers; }
+  unsigned get_page_walk_queue_size() const { return m_page_walk_queue_size; }
+  unsigned get_memory_ports() const { return m_memory_ports; }
+
+  const char *m_config_string;
+
+ private:
+  bool m_enabled;
+  unsigned m_num_levels;      // Number of page table levels (default 4 for x86-64)
+  unsigned m_level_latency[4]; // Latency for each level access
+  bool m_pwc_enabled;         // Page Walk Cache enabled
+  unsigned m_pwc_size;        // PWC entries (single-level)
+  // Multi-level PWC configuration
+  bool m_pwc_multilevel;      // Multi-level PWC enabled
+  unsigned m_pwc_l1_size;     // L1 PWC size (PML4 level)
+  unsigned m_pwc_l2_size;     // L2 PWC size (PDPT level)
+  unsigned m_pwc_l3_size;     // L3 PWC size (PD level)
+  // Parallel walker configuration
+  bool m_parallel_walkers_enabled;  // Enable parallel page walkers
+  unsigned m_num_walkers;           // Number of concurrent walkers (16)
+  unsigned m_page_walk_queue_size;  // Page walk queue size (128)
+  unsigned m_memory_ports;          // Memory ports for PT access (16)
+};
+
+// Page walk request structure for parallel walker queue
+struct page_walk_request {
+  page_walk_request() {
+    vpn = 0;
+    page_size = PAGE_4KB;
+    total_levels = 4;
+    mf = NULL;
+    enqueue_cycle = 0;
+    priority = 0;
+  }
+
+  new_addr_type vpn;               // Virtual Page Number being walked
+  page_size_t page_size;           // Page size (determines walk depth)
+  unsigned total_levels;           // Total levels to walk (4 for 4KB, 3 for 2MB)
+  mem_fetch *mf;                   // Associated memory fetch
+  unsigned long long enqueue_cycle; // Cycle when enqueued
+  unsigned priority;               // Priority for scheduling (higher = more urgent)
+};
+
+// Page walk queue - manages pending page walk requests
+class page_walk_queue {
+ public:
+  page_walk_queue(unsigned max_size);
+
+  // Queue status queries
+  bool full() const { return m_queue.size() >= m_max_size; }
+  bool empty() const { return m_queue.empty(); }
+  unsigned size() const { return m_queue.size(); }
+  unsigned get_max_size() const { return m_max_size; }
+
+  // Queue operations
+  void enqueue(const page_walk_request &req);
+  page_walk_request dequeue();  // Returns next request (FIFO order)
+
+  // Statistics
+  unsigned long long get_enqueued_count() const { return m_enqueued_count; }
+  unsigned long long get_dequeued_count() const { return m_dequeued_count; }
+  unsigned long long get_queue_full_stalls() const { return m_queue_full_stalls; }
+
+ private:
+  unsigned m_max_size;
+  std::list<page_walk_request> m_queue;
+
+  // Statistics
+  unsigned long long m_enqueued_count;
+  unsigned long long m_dequeued_count;
+  unsigned long long m_queue_full_stalls;
+};
+
+// Memory port arbiter - manages memory ports for page table accesses
+class memory_port_arbiter {
+ public:
+  memory_port_arbiter(unsigned num_ports);
+
+  // Try to reserve a memory port for page table access
+  bool reserve_port();
+
+  // Release a port (called when PT access completes)
+  void release_port();
+
+  // Query port availability
+  bool port_available() const;
+  unsigned get_free_ports() const;
+  unsigned get_occupied_ports() const { return m_occupied_ports; }
+  unsigned get_num_ports() const { return m_num_ports; }
+
+  // Statistics
+  unsigned long long get_port_conflicts() const { return m_port_conflicts; }
+
+ private:
+  unsigned m_num_ports;
+  unsigned m_occupied_ports;
+  unsigned long long m_port_conflicts;  // Count of failed reserve attempts
+};
+
+// Page Walk Cache entry (caches intermediate page table entries)
+struct pwc_entry {
+  pwc_entry() {
+    m_valid = false;
+    m_vpn = 0;
+    m_level = 0;
+    m_pte_addr = 0;
+    m_last_access = 0;
+    m_vpn_mask = 0;
+  }
+
+  bool m_valid;
+  new_addr_type m_vpn;           // VPN bits for this level
+  unsigned m_level;              // Which PT level this caches (0=PML4, 1=PDPT, 2=PD, 3=PT)
+  new_addr_type m_pte_addr;      // Page table entry address
+  unsigned long long m_last_access;
+  new_addr_type m_vpn_mask;      // VPN mask for this level (for multi-level PWC)
+};
+
+// Page walk tracker - handles TLB miss page table walks with multi-level support
+class page_walk_tracker {
+ public:
+  page_walk_tracker() {
+    m_pwc_enabled = false;
+    m_pwc_size = 0;
+    m_parallel_mode_enabled = false;
+    m_walk_queue = NULL;
+    m_memory_arbiter = NULL;
+    m_num_walkers = 1;
+    m_parallel_walks_initiated = 0;
+    m_parallel_walks_completed = 0;
+    m_walker_utilization_cycles = 0;
+  }
+
+  // Initialize with page walk configuration
+  void init(const page_walk_config &config);
+
+  // Check if a page walk is pending for this VPN
+  bool is_walk_pending(new_addr_type vpn) const {
+    return m_pending_walks.find(vpn) != m_pending_walks.end();
+  }
+
+  // Initiate a new page walk (single-level, legacy)
+  void initiate_walk(new_addr_type vpn, mem_fetch *mf,
+                     unsigned long long start_cycle, unsigned latency);
+
+  // Initiate a multi-level page walk (x86-64 4-level for 4KB, 3-level for 2MB)
+  void initiate_multilevel_walk(new_addr_type vpn, mem_fetch *mf,
+                                unsigned long long start_cycle,
+                                const page_walk_config &config,
+                                page_size_t page_size = PAGE_4KB);
+
+  // Add a request to an existing pending walk
+  void add_pending_request(new_addr_type vpn, mem_fetch *mf);
+
+  // Parallel walker methods
+  bool initiate_parallel_walk(new_addr_type vpn, mem_fetch *mf,
+                              unsigned long long cycle,
+                              const page_walk_config &config,
+                              page_size_t page_size = PAGE_4KB);
+  bool is_parallel_walker_queue_full() const;
+  unsigned get_num_active_walkers() const;
+
+  // Process page walks - returns list of completed VPNs
+  std::list<new_addr_type> cycle(unsigned long long current_cycle);
+
+  // Get waiting requests for a completed walk
+  std::list<mem_fetch *> get_waiting_requests(new_addr_type vpn);
+
+  // Get number of pending walks
+  unsigned num_pending_walks() const { return m_pending_walks.size(); }
+
+  // PWC operations
+  bool pwc_lookup(new_addr_type vpn, unsigned level);
+  void pwc_fill(new_addr_type vpn, unsigned level, new_addr_type pte_addr,
+                unsigned long long cycle);
+
+  // Statistics
+  unsigned long long get_pwc_hits() const { return m_pwc_hits; }
+  unsigned long long get_pwc_misses() const { return m_pwc_misses; }
+  unsigned long long get_level_accesses(unsigned level) const {
+    return (level < 4) ? m_level_accesses[level] : 0;
+  }
+
+  // Multi-level PWC statistics
+  unsigned long long get_pwc_l1_hits() const { return m_pwc_l1_hits; }
+  unsigned long long get_pwc_l1_misses() const { return m_pwc_l1_misses; }
+  unsigned long long get_pwc_l2_hits() const { return m_pwc_l2_hits; }
+  unsigned long long get_pwc_l2_misses() const { return m_pwc_l2_misses; }
+  unsigned long long get_pwc_l3_hits() const { return m_pwc_l3_hits; }
+  unsigned long long get_pwc_l3_misses() const { return m_pwc_l3_misses; }
+
+  // Parallel walker statistics
+  unsigned long long get_parallel_walks_initiated() const {
+    return m_parallel_walks_initiated;
+  }
+  unsigned long long get_parallel_walks_completed() const {
+    return m_parallel_walks_completed;
+  }
+  unsigned long long get_walker_utilization_cycles() const {
+    return m_walker_utilization_cycles;
+  }
+
+ private:
+  struct pending_walk {
+    new_addr_type vpn;
+    unsigned long long start_cycle;
+    unsigned long long completion_cycle;
+    std::list<mem_fetch *> waiting_requests;
+
+    // Multi-level page walk state
+    bool is_multilevel;
+    page_size_t page_size;       // Page size for this walk (determines walk depth)
+    unsigned current_level;      // Current level being accessed
+    unsigned total_levels;       // Total levels to walk (4 for 4KB, 3 for 2MB)
+    unsigned levels_remaining;   // Levels left to access
+    unsigned level_latency[4];   // Latency for each level
+  };
+
+  // Parallel page walk state - tracks concurrent walks
+  struct parallel_pending_walk {
+    parallel_pending_walk() {
+      vpn = 0;
+      page_size = PAGE_4KB;
+      total_levels = 4;
+      current_level = 0;
+      walker_id = 0;
+      mf = NULL;
+      active = false;
+      for (int i = 0; i < 4; i++) {
+        level_start_cycle[i] = 0;
+        level_complete_cycle[i] = 0;
+        level_port_reserved[i] = false;
+      }
+    }
+
+    new_addr_type vpn;
+    page_size_t page_size;
+    unsigned total_levels;
+    unsigned current_level;           // Current level being processed
+    unsigned walker_id;               // Which walker is processing this
+    mem_fetch *mf;                    // Associated memory fetch
+    bool active;                      // Is this walker slot active?
+
+    // Per-level state
+    unsigned long long level_start_cycle[4];
+    unsigned long long level_complete_cycle[4];
+    bool level_port_reserved[4];      // Port reservation status per level
+  };
+
+  std::map<new_addr_type, pending_walk> m_pending_walks;
+
+  // Parallel walker infrastructure
+  bool m_parallel_mode_enabled;
+  page_walk_queue *m_walk_queue;
+  memory_port_arbiter *m_memory_arbiter;
+  std::vector<parallel_pending_walk> m_walker_slots;  // One slot per walker
+  unsigned m_num_walkers;
+
+  // Parallel walker statistics
+  unsigned long long m_parallel_walks_initiated;
+  unsigned long long m_parallel_walks_completed;
+  unsigned long long m_walker_utilization_cycles;  // Sum of cycles with active walkers
+
+  // Page Walk Cache
+  bool m_pwc_enabled;
+  unsigned m_pwc_size;
+  std::vector<pwc_entry> m_pwc_entries;
+
+  // Multi-level PWC (per-level caches)
+  std::vector<pwc_entry> m_pwc_l1;  // PML4 (level 0) cache
+  std::vector<pwc_entry> m_pwc_l2;  // PDPT (level 1) cache
+  std::vector<pwc_entry> m_pwc_l3;  // PD (level 2) cache
+
+  // Statistics
+  unsigned long long m_pwc_hits;
+  unsigned long long m_pwc_misses;
+  unsigned long long m_level_accesses[4];  // Accesses per PT level
+
+  // Multi-level PWC statistics
+  unsigned long long m_pwc_l1_hits;
+  unsigned long long m_pwc_l1_misses;
+  unsigned long long m_pwc_l2_hits;
+  unsigned long long m_pwc_l2_misses;
+  unsigned long long m_pwc_l3_hits;
+  unsigned long long m_pwc_l3_misses;
+
+  // Helper method to get VPN mask for level-specific PWC lookups
+  new_addr_type get_vpn_mask_for_level(unsigned level) const;
+};
+
+// MSHR (Miss Status Holding Register) table for TLB
+// Manages concurrent TLB misses and request coalescing
+class tlb_mshr_table {
+ public:
+  tlb_mshr_table(unsigned num_entries, unsigned max_merged);
+  ~tlb_mshr_table();
+
+  // Check if VPN already has pending page walk
+  bool probe(new_addr_type vpn) const;
+
+  // Check if can allocate/merge for this VPN
+  bool full(new_addr_type vpn) const;
+
+  // Add or merge request for this VPN
+  void add(new_addr_type vpn, mem_fetch *mf);
+
+  // Mark page walk complete, entry ready to fill TLB
+  void mark_ready(new_addr_type vpn);
+
+  // Get next ready request
+  mem_fetch *next_access();
+
+  // Check for ready entries
+  bool access_ready() const { return !m_current_response.empty(); }
+
+  // Get number of entries currently in use
+  unsigned get_num_entries() const { return m_data.size(); }
+
+  // Statistics
+  void print_stats(FILE *fp) const;
+
+ private:
+  const unsigned m_num_entries;      // Max MSHR entries
+  const unsigned m_max_merged;       // Max requests per entry
+
+  struct mshr_entry {
+    std::list<mem_fetch *> m_list;   // Coalesced requests
+    bool m_ready;                     // Page walk completed
+  };
+
+  typedef std::map<new_addr_type, mshr_entry> table;
+  table m_data;  // VPN → MSHR entry mapping
+
+  std::list<new_addr_type> m_current_response;  // Ready VPNs
+};
+
+// TLB bandwidth/port management
+class tlb_bandwidth_management {
+ public:
+  tlb_bandwidth_management(const tlb_config &config);
+
+  // Try to reserve a lookup port
+  bool reserve_port();
+
+  // Called each cycle to free up ports
+  void replenish();
+
+  // Query port availability
+  bool port_available() const;
+  unsigned get_free_ports() const;
+  unsigned get_occupied_ports() const { return m_occupied_ports; }
+
+ private:
+  const tlb_config &m_config;
+  unsigned m_occupied_ports;  // Number of currently busy ports
+
+  struct port_reservation {
+    unsigned cycles_remaining;
+  };
+  std::vector<port_reservation> m_ports;
+};
+
+// Main TLB class
+class tlb_tag_array {
+ public:
+  tlb_tag_array(const char *name, const tlb_config &config, unsigned core_id,
+                shader_core_stats *stats);
+  ~tlb_tag_array();
+
+  // Set L2 TLB for hierarchical lookups
+  void set_l2_tlb(tlb_tag_array *l2_tlb) { m_l2_tlb = l2_tlb; }
+
+  // Set page walk configuration
+  void set_page_walk_config(const page_walk_config &pw_config);
+
+  // Main access interface
+  enum tlb_request_status access(new_addr_type vaddr, mem_fetch *mf,
+                                  unsigned long long cycle);
+
+  // Check if address would hit (probe without updating)
+  enum tlb_request_status probe(new_addr_type vaddr) const;
+
+  // Translate virtual address to physical address
+  new_addr_type translate(new_addr_type vaddr) const;
+
+  // Fill TLB entry after page walk completes
+  void fill(new_addr_type vpn, new_addr_type ppn, unsigned long long cycle);
+
+  // Fill TLB entry from L2 (no page walk needed)
+  void fill_from_l2(new_addr_type vpn, new_addr_type ppn,
+                    unsigned long long cycle);
+
+  // Process TLB cycles (page walks, pending requests)
+  void cycle(unsigned long long current_cycle);
+
+  // Print TLB statistics
+  void print(FILE *fp) const;
+
+  // Print detailed TLB statistics including MSHR stats
+  void print_stats(FILE *fp) const;
+
+  // Get VPN from virtual address (using bit shift for efficiency)
+  new_addr_type get_vpn(new_addr_type vaddr) const {
+    return vaddr >> m_config.get_page_offset_bits();
+  }
+
+  // Get page offset from virtual address (using bit mask for efficiency)
+  new_addr_type get_page_offset(new_addr_type vaddr) const {
+    return vaddr & m_config.get_page_offset_mask();
+  }
+
+  // Get PPN for a given VPN (for L2 TLB filling L1)
+  new_addr_type get_ppn(new_addr_type vpn) const;
+
+  // Get page size type
+  page_size_t get_page_size_type() const {
+    return m_config.get_page_size_type();
+  }
+
+  // Check if TLB is full
+  bool is_full() const;
+
+ private:
+  // Set-associative helper functions
+  unsigned get_set_index(new_addr_type vpn) const {
+    if (m_config.is_fully_associative()) {
+      return 0;  // Single set for fully associative
+    }
+    // Simple modulo hash for set indexing
+    return vpn % m_config.get_num_sets();
+  }
+
+  unsigned get_entry_index(unsigned set_index, unsigned way) const {
+    return set_index * m_config.get_num_ways() + way;
+  }
+
+  // Find entry for given VPN
+  int find_entry(new_addr_type vpn) const;
+
+  // Find LRU entry for eviction (now takes VPN for set selection)
+  unsigned find_lru_entry(new_addr_type vpn) const;
+
+  // Allocate a new entry
+  void allocate_entry(new_addr_type vpn, new_addr_type ppn,
+                      unsigned long long cycle);
+
+  // Update statistics
+  void update_stats(bool hit, bool miss, bool stall);
+
+  // Simulate address translation (identity mapping for now)
+  new_addr_type simulate_translation(new_addr_type vpn) const {
+    // Simple identity mapping: physical page = virtual page
+    // Future: can implement more sophisticated translation
+    return vpn;
+  }
+
+  // Configuration
+  const char *m_name;
+  tlb_config m_config;
+  page_walk_config m_page_walk_config;
+  unsigned m_core_id;
+
+  // TLB entries (fully associative)
+  std::vector<tlb_entry> m_entries;
+
+  // Page walk tracker
+  page_walk_tracker m_page_walk_tracker;
+
+  // MSHR table for concurrent TLB misses
+  tlb_mshr_table *m_mshrs;
+
+  // Bandwidth/port management
+  tlb_bandwidth_management *m_bandwidth_mgmt;
+
+  // Lookup latency queue (for pipelined access)
+  std::list<mem_fetch *> m_lookup_queue;
+  unsigned m_lookup_latency_remaining;
+
+  // L2 TLB (for hierarchical lookups)
+  tlb_tag_array *m_l2_tlb;
+
+  // Statistics
+  shader_core_stats *m_stats;
+  unsigned long long m_access_count;
+  unsigned long long m_hit_count;
+  unsigned long long m_miss_count;
+  unsigned long long m_stall_count;
+  unsigned long long m_l2_hit_count;  // Hits in L2 after L1 miss
+  // MSHR statistics
+  unsigned long long m_mshr_hits;
+  unsigned long long m_mshr_merge_fail;
+  unsigned long long m_mshr_alloc_fail;
+  // Port contention statistics
+  unsigned long long m_port_stalls;
+
+  // Current cycle
+  unsigned long long m_current_cycle;
+};
+
+#endif  // GPU_TLB_H
