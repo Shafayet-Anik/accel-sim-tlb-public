@@ -17,7 +17,7 @@ def getColId(colHeader, headerLine):
 
 
 def kill_all_running_jobs(jobstatus_out_filename):
-    jobstatus_out_file = open(jobstatus_out_filename, "r")
+    jobstatus_out_file = open(jobstatus_out_filename, "r", errors="ignore")
     jobStatusCol = None
     torqueJobCol = None
     appCol = None
@@ -260,7 +260,7 @@ while True:
     if num_error > 0:
         print("Contents {0}:".format(failed_job_file))
         if options.verbose and os.path.exists(failed_job_file):
-            print(open(failed_job_file).read())
+            print(open(failed_job_file, errors="ignore").read())
 
     if num_running + num_waiting == 0:
         print("All {0} Tests Done.".format(total))

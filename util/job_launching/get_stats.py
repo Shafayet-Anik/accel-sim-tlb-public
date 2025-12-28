@@ -244,7 +244,7 @@ else:
         if not os.path.isfile(logfile):
             exit("Cannot open Logfile " + logfile)
 
-        with open(logfile) as f:
+        with open(logfile, errors="ignore") as f:
             added_cfgs = set()
             added_apps = set()
             for line in f:
@@ -302,7 +302,7 @@ for idx, app_and_args in enumerate(apps_and_args):
         # Do a quick 100-line pass to get the GPGPU-Sim Version number
         MAX_LINES = 100
         count = 0
-        f = open(outfile)
+        f = open(outfile, errors="ignore")
         for line in f:
             count += 1
             if count >= MAX_LINES:
@@ -326,7 +326,7 @@ for idx, app_and_args in enumerate(apps_and_args):
         MAX_LINES = 10000
         BYTES_TO_READ = int(250 * 1024 * 1024)
         count = 0
-        f = open(outfile)
+        f = open(outfile, errors="ignore")
         fsize = int(os.stat(outfile).st_size)
         if fsize > BYTES_TO_READ:
             f.seek(0, os.SEEK_END)
@@ -358,7 +358,7 @@ for idx, app_and_args in enumerate(apps_and_args):
                 all_named_kernels[app_and_args].append("final_kernel")
             BYTES_TO_READ = int(250 * 1024 * 1024)
             count = 0
-            f = open(outfile)
+            f = open(outfile, errors="ignore")
             fsize = int(os.stat(outfile).st_size)
             files_parsed += 1
             if fsize > BYTES_TO_READ:
@@ -392,7 +392,7 @@ for idx, app_and_args in enumerate(apps_and_args):
             running_kcount = {}
             files_parsed += 1
             bytes_parsed += os.stat(outfile).st_size
-            f = open(outfile)
+            f = open(outfile, errors="ignore")
             # print("Parsing File {0}. Size: {1}".format(outfile, millify(os.stat(outfile).st_size)))
             for line in f:
                 # If we ended simulation due to too many insn - ignore the last kernel launch, as it is no complete.

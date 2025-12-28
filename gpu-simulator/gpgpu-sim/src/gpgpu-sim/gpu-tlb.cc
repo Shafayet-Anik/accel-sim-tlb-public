@@ -884,10 +884,9 @@ std::list<new_addr_type> page_walk_tracker::cycle(
           // Walk completed
           completed_vpns.push_back(walker.vpn);
 
-          // Add mf to a completion map for retrieval
-          if (walker.mf != NULL) {
-            m_pending_walks[walker.vpn].waiting_requests.push_back(walker.mf);
-          }
+          // Note: Parallel walkers manage their own state and should NOT
+          // add to m_pending_walks (that's for sequential walkers only).
+          // This prevents duplicate VPN entries in completed_vpns list.
 
           // Mark walker as idle
           walker.active = false;
