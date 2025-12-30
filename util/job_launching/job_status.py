@@ -492,7 +492,8 @@ for logfile in parsed_logfiles:
                 # Only go up for 1000 lines looking for stuff
                 MAX_LINES = 10000
                 count = 0
-                for line in reversed(open(sim_file).readlines()):
+                # Some sim outputs contain non-UTF8 bytes; ignore decoding errors so we can still scan logs.
+                for line in reversed(open(sim_file, errors="ignore").readlines()):
                     count += 1
                     if count >= MAX_LINES:
                         break
@@ -574,15 +575,17 @@ for logfile in parsed_logfiles:
                 )
                 failed_job_text += "------------------\n"
                 count = 0
-                for line in reversed(open(outfile).readlines()):
-                    failed_job_text += line.rstrip() + "\n"
-                    count += 1
-                    if count == int(options.num_lines):
-                        break
+                with open(outfile, errors="replace") as outfile_handle:
+                    for line in reversed(outfile_handle.readlines()):
+                        failed_job_text += line.rstrip() + "\n"
+                        count += 1
+                        if count == int(options.num_lines):
+                            break
                 failed_job_text += "------------------\n"
                 failed_job_text += "\nContents of " + errfile + "\n"
                 failed_job_text += "------------------\n"
-                failed_job_text += open(errfile).read() + "\n"
+                with open(errfile, errors="replace") as errfile_handle:
+                    failed_job_text += errfile_handle.read() + "\n"
                 failed_job_text += "------------------\n"
                 failed_job_text += (
                     "**********************************************************\n"
