@@ -1090,11 +1090,13 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   // Print initialization message
   if (m_config.is_fully_associative()) {
     printf("Created TLB %s: %u entries (fully associative), %u KB pages\n",
-           m_name, m_config.get_num_entries(), m_config.get_page_size_KB());
+           m_name.c_str(), m_config.get_num_entries(),
+           m_config.get_page_size_KB());
   } else {
     printf("Created TLB %s: %u entries (%u sets x %u ways), %u KB pages\n",
-           m_name, m_config.get_num_entries(), m_config.get_num_sets(),
-           m_config.get_num_ways(), m_config.get_page_size_KB());
+           m_name.c_str(), m_config.get_num_entries(),
+           m_config.get_num_sets(), m_config.get_num_ways(),
+           m_config.get_page_size_KB());
   }
 }
 
@@ -1396,8 +1398,8 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
 }
 
 void tlb_tag_array::print(FILE *fp) const {
-  fprintf(fp, "\n============= %s Statistics (Core %u) =============\n", m_name,
-          m_core_id);
+  fprintf(fp, "\n============= %s Statistics (Core %u) =============\n",
+          m_name.c_str(), m_core_id);
   fprintf(fp, "Total Accesses:  %llu\n", m_access_count);
   fprintf(fp, "Total Hits:      %llu\n", m_hit_count);
   fprintf(fp, "Total Misses:    %llu\n", m_miss_count);
