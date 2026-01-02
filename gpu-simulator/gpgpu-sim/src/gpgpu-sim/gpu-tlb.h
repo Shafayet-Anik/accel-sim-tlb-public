@@ -28,6 +28,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <list>
 #include <map>
 #include <vector>
@@ -676,7 +677,7 @@ class tlb_tag_array {
   }
 
   // Configuration
-  const char *m_name;
+  std::string m_name;
   tlb_config m_config;
   page_walk_config m_page_walk_config;
   unsigned m_core_id;

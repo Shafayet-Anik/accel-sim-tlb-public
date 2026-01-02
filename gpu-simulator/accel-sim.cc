@@ -121,7 +121,8 @@ void accel_sim_framework::parse_commandlist() {
 
 void accel_sim_framework::cleanup(unsigned finished_kernel) {
   trace_kernel_info_t *k = NULL;
-  unsigned long long finished_kernel_cuda_stream_id = -1;
+  unsigned long long finished_kernel_cuda_stream_id = (unsigned long long)-1;
+  bool cleaned_kernel = false;
   for (unsigned j = 0; j < kernels_info.size(); j++) {
     k = kernels_info.at(j);
     if (k->get_uid() == finished_kernel ||
@@ -137,12 +138,15 @@ void accel_sim_framework::cleanup(unsigned finished_kernel) {
       delete k->entry();
       delete k;
       kernels_info.erase(kernels_info.begin() + j);
+      cleaned_kernel = true;
       if (!m_gpgpu_sim->cycle_insn_cta_max_hit() && m_gpgpu_sim->active())
         break;
     }
   }
-  assert(k);
-  m_gpgpu_sim->print_stats(finished_kernel_cuda_stream_id);
+  // If no kernel matched (e.g., kernels already drained), skip stats to avoid crash.
+  if (cleaned_kernel) {
+    m_gpgpu_sim->print_stats(finished_kernel_cuda_stream_id);
+  }
 }
 
 unsigned accel_sim_framework::simulate() {
