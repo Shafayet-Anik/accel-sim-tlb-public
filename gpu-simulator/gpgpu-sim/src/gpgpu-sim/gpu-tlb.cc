@@ -1141,6 +1141,15 @@ enum tlb_request_status tlb_tag_array::probe(new_addr_type vaddr) const {
   return TLB_MISS;
 }
 
+void tlb_tag_array::record_probe(bool hit) {
+  m_access_count++;
+  if (hit) {
+    m_hit_count++;
+  } else {
+    m_miss_count++;
+  }
+}
+
 enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                mem_fetch *mf,
                                                unsigned long long cycle) {
@@ -1177,6 +1186,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (m_l2_tlb != NULL) {
     // Check L2 TLB
     enum tlb_request_status l2_status = m_l2_tlb->probe(vaddr);
+    m_l2_tlb->record_probe(l2_status == TLB_HIT);
 
     if (l2_status == TLB_HIT) {
       // L2 TLB hit - get translation and fill L1

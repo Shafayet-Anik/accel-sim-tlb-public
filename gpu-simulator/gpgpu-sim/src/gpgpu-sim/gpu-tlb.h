@@ -602,6 +602,9 @@ class tlb_tag_array {
   // Check if address would hit (probe without updating)
   enum tlb_request_status probe(new_addr_type vaddr) const;
 
+  // Record probe stats (used for shared L2 TLB accounting)
+  void record_probe(bool hit);
+
   // Translate virtual address to physical address
   new_addr_type translate(new_addr_type vaddr) const;
 
