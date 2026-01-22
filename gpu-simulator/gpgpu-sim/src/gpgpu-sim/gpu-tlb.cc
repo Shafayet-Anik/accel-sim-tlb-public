@@ -1720,7 +1720,8 @@ void tlb_tag_array::update_stats(bool hit, bool miss, bool stall) {
     if (hit && m_stats->m_num_tlb_hits) {
       m_stats->m_num_tlb_hits[m_core_id]++;
     }
-    if (!hit && m_stats->m_num_tlb_misses) {
+    // Count only true miss events (not retries on pending/reservation fail).
+    if (miss && m_stats->m_num_tlb_misses) {
       m_stats->m_num_tlb_misses[m_core_id]++;
     }
   }
