@@ -989,12 +989,6 @@ void gpgpu_sim::stop_all_running_kernels() {
 }
 
 void exec_gpgpu_sim::createSIMTCluster() {
-  m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
-  for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
-    m_cluster[i] =
-        new exec_simt_core_cluster(this, i, m_shader_config, m_memory_config,
-                                   m_shader_stats, m_memory_stats);
-
   // Create shared L2 TLB for 4KB pages if configured
   if (!m_shader_config->m_L2_TLB_config.disabled()) {
     char TLB_name[64];
@@ -1018,19 +1012,23 @@ void exec_gpgpu_sim::createSIMTCluster() {
     // Set page walk configuration if enabled
     if (m_shader_config->m_page_walk_config.is_enabled()) {
       m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    }
+  }
+
+  m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
+  for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+    m_cluster[i] =
+        new exec_simt_core_cluster(this, i, m_shader_config, m_memory_config,
+                                   m_shader_stats, m_memory_stats);
+  if (m_L2_TLB || m_L2_TLB_2MB) {
+    for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
+      m_cluster[i]->connect_l2_tlbs(m_L2_TLB, m_L2_TLB_2MB);
     }
   }
 }
 
 // SST get its own simt_cluster
 void sst_gpgpu_sim::createSIMTCluster() {
-  m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
-  for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
-    m_cluster[i] =
-        new sst_simt_core_cluster(this, i, m_shader_config, m_memory_config,
-                                  m_shader_stats, m_memory_stats);
-  SST_gpgpu_reply_buffer.resize(m_shader_config->n_simt_clusters);
-
   // Create shared L2 TLB for 4KB pages if configured
   if (!m_shader_config->m_L2_TLB_config.disabled()) {
     char TLB_name[64];
@@ -1054,6 +1052,18 @@ void sst_gpgpu_sim::createSIMTCluster() {
     // Set page walk configuration if enabled
     if (m_shader_config->m_page_walk_config.is_enabled()) {
       m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    }
+  }
+
+  m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
+  for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+    m_cluster[i] =
+        new sst_simt_core_cluster(this, i, m_shader_config, m_memory_config,
+                                  m_shader_stats, m_memory_stats);
+  SST_gpgpu_reply_buffer.resize(m_shader_config->n_simt_clusters);
+  if (m_L2_TLB || m_L2_TLB_2MB) {
+    for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
+      m_cluster[i]->connect_l2_tlbs(m_L2_TLB, m_L2_TLB_2MB);
     }
   }
 }

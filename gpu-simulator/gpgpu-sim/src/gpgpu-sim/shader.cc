@@ -745,12 +745,20 @@ void shader_core_stats::print(FILE *fout) const {
     unsigned total_hits = 0;
     unsigned total_misses = 0;
     unsigned total_stalls = 0;
+    unsigned total_stall_ptw = 0;
+    unsigned total_stall_mshr_fail = 0;
+    unsigned total_stall_other = 0;
 
     for (unsigned i = 0; i < m_config->num_shader(); i++) {
       total_accesses += m_num_tlb_accesses[i];
       total_hits += m_num_tlb_hits[i];
       if (m_num_tlb_misses) total_misses += m_num_tlb_misses[i];
       if (m_num_tlb_stalls) total_stalls += m_num_tlb_stalls[i];
+      if (m_num_tlb_stall_ptw) total_stall_ptw += m_num_tlb_stall_ptw[i];
+      if (m_num_tlb_stall_mshr_fail)
+        total_stall_mshr_fail += m_num_tlb_stall_mshr_fail[i];
+      if (m_num_tlb_stall_other)
+        total_stall_other += m_num_tlb_stall_other[i];
     }
 
     if (total_accesses > 0) {
@@ -763,6 +771,18 @@ void shader_core_stats::print(FILE *fout) const {
       fprintf(fout, "gpgpu_n_tlb_miss_rate = %.4f\n",
               (float)total_misses / (float)total_accesses);
       fprintf(fout, "gpgpu_n_tlb_stall_cycles = %u\n", total_stalls);
+      fprintf(fout, "gpgpu_n_tlb_stall_ptw = %u\n", total_stall_ptw);
+      fprintf(fout, "gpgpu_n_tlb_stall_mshr_fail = %u\n",
+              total_stall_mshr_fail);
+      fprintf(fout, "gpgpu_n_tlb_stall_other = %u\n", total_stall_other);
+      if (total_stalls > 0) {
+        fprintf(fout, "gpgpu_n_tlb_stall_ptw_pct = %.4f\n",
+                (float)total_stall_ptw / (float)total_stalls * 100);
+        fprintf(fout, "gpgpu_n_tlb_stall_mshr_fail_pct = %.4f\n",
+                (float)total_stall_mshr_fail / (float)total_stalls * 100);
+        fprintf(fout, "gpgpu_n_tlb_stall_other_pct = %.4f\n",
+                (float)total_stall_other / (float)total_stalls * 100);
+      }
       fprintf(fout, "==================================================\n");
     }
   }
@@ -2179,6 +2199,25 @@ void ldst_unit::L1_latency_queue_cycle() {
           // Track stall statistics
           if (m_stats->m_num_tlb_stalls) {
             m_stats->m_num_tlb_stalls[m_sid]++;
+          }
+          if (m_stats->m_num_tlb_stall_ptw ||
+              m_stats->m_num_tlb_stall_mshr_fail ||
+              m_stats->m_num_tlb_stall_other) {
+            switch (tlb_status) {
+              case TLB_MISS:
+              case TLB_MISS_PENDING:
+                if (m_stats->m_num_tlb_stall_ptw)
+                  m_stats->m_num_tlb_stall_ptw[m_sid]++;
+                break;
+              case TLB_RESERVATION_FAIL:
+                if (m_stats->m_num_tlb_stall_mshr_fail)
+                  m_stats->m_num_tlb_stall_mshr_fail[m_sid]++;
+                break;
+              default:
+                if (m_stats->m_num_tlb_stall_other)
+                  m_stats->m_num_tlb_stall_other[m_sid]++;
+                break;
+            }
           }
           // Keep request in queue, will retry next cycle
           continue;  // Skip to next bank
@@ -4623,6 +4662,20 @@ void simt_core_cluster::core_cycle() {
 void simt_core_cluster::reinit() {
   for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; i++)
     m_core[i]->reinit(0, m_config->n_thread_per_shader, true);
+}
+
+void simt_core_cluster::connect_l2_tlbs(tlb_tag_array *l2_tlb,
+                                        tlb_tag_array *l2_tlb_2mb) {
+  for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; i++) {
+    ldst_unit *ldst = m_core[i]->get_ldst_unit();
+    if (!ldst) continue;
+    if (l2_tlb && ldst->get_L1D_TLB()) {
+      ldst->get_L1D_TLB()->set_l2_tlb(l2_tlb);
+    }
+    if (l2_tlb_2mb && ldst->get_L1D_TLB_2MB()) {
+      ldst->get_L1D_TLB_2MB()->set_l2_tlb(l2_tlb_2mb);
+    }
+  }
 }
 
 unsigned simt_core_cluster::max_cta(const kernel_info_t &kernel) {

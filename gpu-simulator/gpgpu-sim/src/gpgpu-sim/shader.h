@@ -1790,6 +1790,9 @@ struct shader_core_stats_pod {
   unsigned *m_num_tlb_accesses;
   unsigned *m_num_tlb_misses;
   unsigned *m_num_tlb_stalls;
+  unsigned *m_num_tlb_stall_ptw;
+  unsigned *m_num_tlb_stall_mshr_fail;
+  unsigned *m_num_tlb_stall_other;
   unsigned *m_num_sfu_committed;
   unsigned *m_num_tensor_core_committed;
   unsigned *m_num_mem_committed;
@@ -1916,6 +1919,12 @@ class shader_core_stats : public shader_core_stats_pod {
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_num_tlb_stalls =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_stall_ptw =
+        (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_stall_mshr_fail =
+        (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_stall_other =
+        (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_active_sp_lanes =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_active_sfu_lanes =
@@ -1999,6 +2008,9 @@ class shader_core_stats : public shader_core_stats_pod {
     free(m_num_tlb_accesses);
     free(m_num_tlb_misses);
     free(m_num_tlb_stalls);
+    free(m_num_tlb_stall_ptw);
+    free(m_num_tlb_stall_mshr_fail);
+    free(m_num_tlb_stall_other);
     free(m_num_sfu_committed);
     free(m_num_tensor_core_committed);
     free(m_num_mem_committed);
@@ -2700,6 +2712,7 @@ class simt_core_cluster {
   void get_icnt_stats(long &n_simt_to_mem, long &n_mem_to_simt) const;
   float get_current_occupancy(unsigned long long &active,
                               unsigned long long &total) const;
+  void connect_l2_tlbs(tlb_tag_array *l2_tlb, tlb_tag_array *l2_tlb_2mb);
   virtual void create_shader_core_ctx() = 0;
 
  protected:
