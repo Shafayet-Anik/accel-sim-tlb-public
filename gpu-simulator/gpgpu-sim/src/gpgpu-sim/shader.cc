@@ -747,6 +747,8 @@ void shader_core_stats::print(FILE *fout) const {
     unsigned total_stalls = 0;
     unsigned total_stall_ptw = 0;
     unsigned total_stall_mshr_fail = 0;
+    unsigned total_stall_port_busy = 0;
+    unsigned total_stall_pwq_full = 0;
     unsigned total_stall_other = 0;
 
     for (unsigned i = 0; i < m_config->num_shader(); i++) {
@@ -757,6 +759,10 @@ void shader_core_stats::print(FILE *fout) const {
       if (m_num_tlb_stall_ptw) total_stall_ptw += m_num_tlb_stall_ptw[i];
       if (m_num_tlb_stall_mshr_fail)
         total_stall_mshr_fail += m_num_tlb_stall_mshr_fail[i];
+      if (m_num_tlb_stall_port_busy)
+        total_stall_port_busy += m_num_tlb_stall_port_busy[i];
+      if (m_num_tlb_stall_pwq_full)
+        total_stall_pwq_full += m_num_tlb_stall_pwq_full[i];
       if (m_num_tlb_stall_other)
         total_stall_other += m_num_tlb_stall_other[i];
     }
@@ -774,6 +780,10 @@ void shader_core_stats::print(FILE *fout) const {
       fprintf(fout, "gpgpu_n_tlb_stall_ptw = %u\n", total_stall_ptw);
       fprintf(fout, "gpgpu_n_tlb_stall_mshr_fail = %u\n",
               total_stall_mshr_fail);
+      fprintf(fout, "gpgpu_n_tlb_stall_port_busy = %u\n",
+              total_stall_port_busy);
+      fprintf(fout, "gpgpu_n_tlb_stall_pwq_full = %u\n",
+              total_stall_pwq_full);
       fprintf(fout, "gpgpu_n_tlb_stall_other = %u\n", total_stall_other);
       if (total_stalls > 0) {
         fprintf(fout, "gpgpu_n_tlb_stall_ptw_pct = %.4f\n",
@@ -784,6 +794,52 @@ void shader_core_stats::print(FILE *fout) const {
                 (float)total_stall_other / (float)total_stalls * 100);
       }
       fprintf(fout, "==================================================\n");
+    }
+  }
+
+  // Warp memory instruction address translation histogram
+  {
+    unsigned long long total = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+      total += gpgpu_n_warp_mem_inst_trans_hist[i];
+    }
+    if (total > 0) {
+      fprintf(fout,
+              "\n===== Warp Mem Inst Address Translations (Unique Pages) "
+              "=====\n");
+      fprintf(fout, "gpgpu_n_warp_mem_inst = %llu\n", total);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_1 = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[0]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_2_3 = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[1]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_4_7 = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[2]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_8_15 = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[3]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_16_31 = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[4]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_32p = %llu\n",
+              gpgpu_n_warp_mem_inst_trans_hist[5]);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_1_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[0] / (double)total *
+                  100.0);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_2_3_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[1] / (double)total *
+                  100.0);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_4_7_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[2] / (double)total *
+                  100.0);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_8_15_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[3] / (double)total *
+                  100.0);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_16_31_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[4] / (double)total *
+                  100.0);
+      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_32p_pct = %.4f\n",
+              (double)gpgpu_n_warp_mem_inst_trans_hist[5] / (double)total *
+                  100.0);
+      fprintf(fout,
+              "===============================================================\n");
     }
   }
 
@@ -1140,26 +1196,36 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
 
     // Record the last group that's possbily being monitored by this DEPBAR
     // instr
-    m_warp[warp_id]->m_depbar_start_id = m_warp[warp_id]->m_ldgdepbar_id - 1;
-
-    // Record the last group that's actually being monitored by this DEPBAR
-    // instr
-    unsigned int end_group =
-        m_warp[warp_id]->m_ldgdepbar_id - m_warp[warp_id]->m_depbar_group;
-
-    // Check for the case that the LDGSTSs monitored have finished when
-    // encountering the DEPBAR instruction
     bool done_flag = true;
-    for (int i = 0; i < end_group; i++) {
-      for (int j = 0; j < m_warp[warp_id]->m_ldgdepbar_buf[i].size(); j++) {
-        if (m_warp[warp_id]->m_ldgdepbar_buf[i][j].pc != -1) {
-          done_flag = false;
-          goto UpdateDEPBAR;
+    const size_t ldgdepbar_id = m_warp[warp_id]->m_ldgdepbar_id;
+    const size_t depbar_group = m_warp[warp_id]->m_depbar_group;
+    if (ldgdepbar_id == 0) {
+      // Nothing to wait on; avoid unsigned underflow.
+      m_warp[warp_id]->m_depbar_start_id = 0;
+    } else {
+      m_warp[warp_id]->m_depbar_start_id = ldgdepbar_id - 1;
+
+      // Record the last group that's actually being monitored by this DEPBAR
+      // instr
+      size_t end_group =
+          (ldgdepbar_id > depbar_group) ? (ldgdepbar_id - depbar_group) : 0;
+      const size_t max_groups = m_warp[warp_id]->m_ldgdepbar_buf.size();
+      if (end_group > max_groups) end_group = max_groups;
+
+      // Check for the case that the LDGSTSs monitored have finished when
+      // encountering the DEPBAR instruction
+      for (size_t i = 0; i < end_group; i++) {
+        for (size_t j = 0; j < m_warp[warp_id]->m_ldgdepbar_buf[i].size(); j++) {
+          if (m_warp[warp_id]->m_ldgdepbar_buf[i][j].pc !=
+              static_cast<address_type>(-1)) {
+            done_flag = false;
+            break;
+          }
         }
+        if (!done_flag) break;
       }
     }
 
-  UpdateDEPBAR:
     if (done_flag) {
       if (m_warp[warp_id]->m_waiting_ldgsts) {
         m_warp[warp_id]->m_waiting_ldgsts = false;
@@ -1923,14 +1989,20 @@ void ldst_unit::get_L1T_sub_stats(struct cache_sub_stats &css) const {
 // Add this function to unset depbar
 void shader_core_ctx::unset_depbar(const warp_inst_t &inst) {
   bool done_flag = true;
-  unsigned int end_group = m_warp[inst.warp_id()]->m_depbar_start_id == 0
-                               ? m_warp[inst.warp_id()]->m_ldgdepbar_buf.size()
-                               : (m_warp[inst.warp_id()]->m_depbar_start_id -
-                                  m_warp[inst.warp_id()]->m_depbar_group + 1);
+  unsigned int max_groups = m_warp[inst.warp_id()]->m_ldgdepbar_buf.size();
+  unsigned int end_group = 0;
+  if (m_warp[inst.warp_id()]->m_depbar_start_id == 0) {
+    end_group = max_groups;
+  } else {
+    unsigned int start = m_warp[inst.warp_id()]->m_depbar_start_id;
+    unsigned int dep = m_warp[inst.warp_id()]->m_depbar_group;
+    end_group = (start > dep) ? (start - dep + 1) : 0;
+  }
+  if (end_group > max_groups) end_group = max_groups;
 
   if (inst.m_is_ldgsts) {
-    for (int i = 0; i < m_warp[inst.warp_id()]->m_ldgdepbar_buf.size(); i++) {
-      for (int j = 0; j < m_warp[inst.warp_id()]->m_ldgdepbar_buf[i].size();
+    for (size_t i = 0; i < m_warp[inst.warp_id()]->m_ldgdepbar_buf.size(); i++) {
+      for (size_t j = 0; j < m_warp[inst.warp_id()]->m_ldgdepbar_buf[i].size();
            j++) {
         if (m_warp[inst.warp_id()]->m_ldgdepbar_buf[i][j].pc == inst.pc) {
           // Handle the case that same pc results in multiple LDGSTS
@@ -1945,10 +2017,11 @@ void shader_core_ctx::unset_depbar(const warp_inst_t &inst) {
     }
 
   DoneWB:
-    for (int i = 0; i < end_group; i++) {
-      for (int j = 0; j < m_warp[inst.warp_id()]->m_ldgdepbar_buf[i].size();
+    for (unsigned int i = 0; i < end_group; i++) {
+      for (size_t j = 0; j < m_warp[inst.warp_id()]->m_ldgdepbar_buf[i].size();
            j++) {
-        if (m_warp[inst.warp_id()]->m_ldgdepbar_buf[i][j].pc != -1) {
+        if (m_warp[inst.warp_id()]->m_ldgdepbar_buf[i][j].pc !=
+            static_cast<address_type>(-1)) {
           done_flag = false;
           goto UpdateDEPBAR;
         }
@@ -2202,6 +2275,8 @@ void ldst_unit::L1_latency_queue_cycle() {
           }
           if (m_stats->m_num_tlb_stall_ptw ||
               m_stats->m_num_tlb_stall_mshr_fail ||
+              m_stats->m_num_tlb_stall_port_busy ||
+              m_stats->m_num_tlb_stall_pwq_full ||
               m_stats->m_num_tlb_stall_other) {
             switch (tlb_status) {
               case TLB_MISS:
@@ -2212,6 +2287,18 @@ void ldst_unit::L1_latency_queue_cycle() {
               case TLB_RESERVATION_FAIL:
                 if (m_stats->m_num_tlb_stall_mshr_fail)
                   m_stats->m_num_tlb_stall_mshr_fail[m_sid]++;
+                break;
+              case TLB_PORT_BUSY:
+                if (m_stats->m_num_tlb_stall_port_busy)
+                  m_stats->m_num_tlb_stall_port_busy[m_sid]++;
+                if (m_stats->m_num_tlb_stall_other)
+                  m_stats->m_num_tlb_stall_other[m_sid]++;
+                break;
+              case TLB_PAGE_WALK_QUEUE_FULL:
+                if (m_stats->m_num_tlb_stall_pwq_full)
+                  m_stats->m_num_tlb_stall_pwq_full[m_sid]++;
+                if (m_stats->m_num_tlb_stall_other)
+                  m_stats->m_num_tlb_stall_other[m_sid]++;
                 break;
               default:
                 if (m_stats->m_num_tlb_stall_other)
