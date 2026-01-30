@@ -640,6 +640,12 @@ void shader_core_stats::print(FILE *fout) const {
   fprintf(fout, "gpgpu_n_tex_insn = %d\n", gpgpu_n_tex_insn);
   fprintf(fout, "gpgpu_n_const_mem_insn = %d\n", gpgpu_n_const_insn);
   fprintf(fout, "gpgpu_n_param_mem_insn = %d\n", gpgpu_n_param_insn);
+  
+  fprintf(fout, "\n--- Translations per Warp Instruction (LatPC Fig 3) ---\n");
+  for (auto const& [translations, count] : m_translations_per_warp_inst_dist) {
+      fprintf(fout, "Translations[%u]: %llu\n", translations, count);
+  }
+  fprintf(fout, "--------------------------------------------------------\n");
 
   fprintf(fout, "gpgpu_n_shmem_bkconflict = %d\n", gpgpu_n_shmem_bkconflict);
   fprintf(fout, "gpgpu_n_l1cache_bkconflict = %d\n",
@@ -1134,6 +1140,12 @@ void exec_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
   if (inst.is_load() || inst.is_store()) {
     inst.generate_mem_accesses();
     // inst.print_m_accessq();
+
+    // LatPC Figure 3 Statistic: Count unique pages per warp instruction
+    if (!inst.accessq_empty()) {
+        unsigned unique_pages = inst.count_unique_pages(4096);
+        inc_tlb_translations(unique_pages);
+    }
   }
 }
 

@@ -261,7 +261,7 @@ void page_walk_config::init(const char *config_str) {
   // Example (parallel): "4:20:20:20:20:1:32:16:128:16"
   // Example (multi-level PWC): "4:20:20:20:20:1:32:16:128:16:16:16:16"
   unsigned pwc_enabled_int = 0;
-  int ntok = sscanf(config_str, "%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u",
+  int ntok = sscanf(config_str, "%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u",
                     &m_num_levels,
                     &m_level_latency[0], &m_level_latency[1],
                     &m_level_latency[2], &m_level_latency[3],
@@ -272,7 +272,8 @@ void page_walk_config::init(const char *config_str) {
                     &m_memory_ports,
                     &m_pwc_l1_size,
                     &m_pwc_l2_size,
-                    &m_pwc_l3_size);
+                    &m_pwc_l3_size,
+                    &m_pwc_latency); // Parse new parameter
 
   if (ntok == 7) {
     // Basic configuration (backward compatible)
@@ -289,6 +290,10 @@ void page_walk_config::init(const char *config_str) {
     // Parallel walker configuration with multi-level PWC
     m_parallel_walkers_enabled = true;
     m_pwc_multilevel = true;
+  } else if (ntok == 14) {
+    // Parallel walker config with multi-level PWC and PWC latency
+    m_parallel_walkers_enabled = true;
+    m_pwc_multilevel = true;
   } else {
     fprintf(stderr,
             "Error: Invalid page walk configuration string '%s'\n"
@@ -298,9 +303,8 @@ void page_walk_config::init(const char *config_str) {
             "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>\n"
             "Expected format (multi-level PWC): "
             "<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size>:<walkers>:<queue_size>:<mem_ports>:<pwc_l1>:<pwc_l2>:<pwc_l3>\n"
-            "Example (basic): 4:20:20:20:20:1:32\n"
-            "Example (parallel): 4:20:20:20:20:1:32:16:128:16\n"
-            "Example (multi-level PWC): 4:20:20:20:20:1:32:16:128:16:16:16:16\n",
+            "Expected format (PWC Latency): "
+            "<num_levels>...:<pwc_l3>:<pwc_lat>\n",
             config_str);
     exit(1);
   }
@@ -411,6 +415,7 @@ unsigned memory_port_arbiter::get_free_ports() const {
 void page_walk_tracker::init(const page_walk_config &config) {
   m_pwc_enabled = config.is_pwc_enabled();
   m_pwc_size = config.get_pwc_size();
+  m_pwc_latency = config.get_pwc_latency();
 
   if (m_pwc_enabled) {
     // Check if multi-level PWC is enabled
@@ -481,6 +486,7 @@ void page_walk_tracker::init(const page_walk_config &config) {
 
   for (unsigned i = 0; i < 4; i++) {
     m_level_accesses[i] = 0;
+    m_level_latency[i] = config.get_level_latency(i);
   }
 }
 
@@ -813,6 +819,7 @@ std::list<new_addr_type> page_walk_tracker::cycle(
         walker.level_start_cycle[i] = 0;
         walker.level_complete_cycle[i] = 0;
         walker.level_port_reserved[i] = false;
+        walker.level_pwc_lookup_done[i] = false;
       }
     }
 
@@ -829,7 +836,9 @@ std::list<new_addr_type> page_walk_tracker::cycle(
       unsigned current_level = walker.current_level;
 
       // Check if current level needs port reservation
-      if (!walker.level_port_reserved[current_level]) {
+      // If PWC lookup is already done (and hit), effectively skipping this block to check for completion
+      if (!walker.level_port_reserved[current_level] && !walker.level_pwc_lookup_done[current_level]) {
+      
         // PHASE 5 INTEGRATION: Check PWC first before accessing memory
         bool pwc_hit = false;
         if (m_pwc_enabled) {
@@ -839,8 +848,9 @@ std::list<new_addr_type> page_walk_tracker::cycle(
         if (pwc_hit) {
           // PWC HIT: Skip memory access, mark level as instantly complete
           walker.level_start_cycle[current_level] = current_cycle;
-          walker.level_complete_cycle[current_level] = current_cycle;  // Instant completion
+          walker.level_complete_cycle[current_level] = current_cycle + m_pwc_latency;  // configurable PWC hit latency
           walker.level_port_reserved[current_level] = false;  // No port needed
+          walker.level_pwc_lookup_done[current_level] = true; // Mark lookup as done to prevent re-entry
           // Note: m_level_accesses NOT incremented for PWC hits
           // Continue to level completion check below
         } else {
@@ -848,10 +858,11 @@ std::list<new_addr_type> page_walk_tracker::cycle(
           // Try to reserve memory port for this level
           if (m_memory_arbiter->reserve_port()) {
             walker.level_port_reserved[current_level] = true;
+            walker.level_pwc_lookup_done[current_level] = true; // Mark logic as done (moved to memory phase)
             walker.level_start_cycle[current_level] = current_cycle;
 
             // Determine level latency (from config)
-            unsigned level_latency = 20;  // Default 20 cycles per level
+            unsigned level_latency = m_level_latency[current_level]; 
             walker.level_complete_cycle[current_level] =
                 current_cycle + level_latency;
 

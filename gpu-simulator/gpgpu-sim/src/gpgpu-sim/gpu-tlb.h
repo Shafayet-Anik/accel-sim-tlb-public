@@ -193,6 +193,7 @@ class page_walk_config {
     m_num_walkers = 1;           // Sequential by default
     m_page_walk_queue_size = 16; // Small queue for sequential mode
     m_memory_ports = 16;         // Memory ports for PT access
+    m_pwc_latency = 20;          // Default PWC latency
   }
 
   void init(const char *config_str);
@@ -223,11 +224,13 @@ class page_walk_config {
   unsigned get_num_walkers() const { return m_num_walkers; }
   unsigned get_page_walk_queue_size() const { return m_page_walk_queue_size; }
   unsigned get_memory_ports() const { return m_memory_ports; }
+  unsigned get_pwc_latency() const { return m_pwc_latency; }
 
   const char *m_config_string;
 
  private:
   bool m_enabled;
+  unsigned m_pwc_latency; // Latency for PWC hit
   unsigned m_num_levels;      // Number of page table levels (default 4 for x86-64)
   unsigned m_level_latency[4]; // Latency for each level access
   bool m_pwc_enabled;         // Page Walk Cache enabled
@@ -351,6 +354,7 @@ class page_walk_tracker {
     m_parallel_walks_initiated = 0;
     m_parallel_walks_completed = 0;
     m_walker_utilization_cycles = 0;
+    m_pwc_latency = 20;
   }
 
   // Initialize with page walk configuration
@@ -452,6 +456,7 @@ class page_walk_tracker {
         level_start_cycle[i] = 0;
         level_complete_cycle[i] = 0;
         level_port_reserved[i] = false;
+        level_pwc_lookup_done[i] = false;
       }
     }
 
@@ -467,6 +472,7 @@ class page_walk_tracker {
     unsigned long long level_start_cycle[4];
     unsigned long long level_complete_cycle[4];
     bool level_port_reserved[4];      // Port reservation status per level
+    bool level_pwc_lookup_done[4];    // Flag if PWC lookup performed
   };
 
   std::map<new_addr_type, pending_walk> m_pending_walks;
@@ -497,6 +503,8 @@ class page_walk_tracker {
   unsigned long long m_pwc_hits;
   unsigned long long m_pwc_misses;
   unsigned long long m_level_accesses[4];  // Accesses per PT level
+  unsigned m_level_latency[4];             // Latency for each level
+  unsigned m_pwc_latency;                  // PWC hit latency
 
   // Multi-level PWC statistics
   unsigned long long m_pwc_l1_hits;
