@@ -1233,6 +1233,9 @@ class warp_inst_t : public inst_t {
 
   bool has_dispatch_delay() { return cycles > 0; }
 
+  // Count unique virtual pages touched by this warp instruction.
+  unsigned count_unique_pages(unsigned page_size_bytes) const;
+
   void print(FILE *fout) const;
   unsigned get_uid() const { return m_uid; }
   unsigned long long get_streamID() const { return m_streamID; }

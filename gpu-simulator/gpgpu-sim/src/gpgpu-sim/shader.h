@@ -1792,7 +1792,10 @@ struct shader_core_stats_pod {
   unsigned *m_num_tlb_stalls;
   unsigned *m_num_tlb_stall_ptw;
   unsigned *m_num_tlb_stall_mshr_fail;
+  unsigned *m_num_tlb_stall_port_busy;
+  unsigned *m_num_tlb_stall_pwq_full;
   unsigned *m_num_tlb_stall_other;
+  unsigned long long gpgpu_n_warp_mem_inst_trans_hist[6];
   unsigned *m_num_sfu_committed;
   unsigned *m_num_tensor_core_committed;
   unsigned *m_num_mem_committed;
@@ -1923,6 +1926,10 @@ class shader_core_stats : public shader_core_stats_pod {
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_num_tlb_stall_mshr_fail =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_stall_port_busy =
+        (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_stall_pwq_full =
+        (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_num_tlb_stall_other =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_active_sp_lanes =
@@ -2010,6 +2017,8 @@ class shader_core_stats : public shader_core_stats_pod {
     free(m_num_tlb_stalls);
     free(m_num_tlb_stall_ptw);
     free(m_num_tlb_stall_mshr_fail);
+    free(m_num_tlb_stall_port_busy);
+    free(m_num_tlb_stall_pwq_full);
     free(m_num_tlb_stall_other);
     free(m_num_sfu_committed);
     free(m_num_tensor_core_committed);

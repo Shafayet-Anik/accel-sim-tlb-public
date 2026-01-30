@@ -1801,6 +1801,37 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
     default:
       abort();
   }
+
+  if (active_count == 0) return;
+
+  if (inst.space.get_type() == global_space ||
+      inst.space.get_type() == local_space ||
+      inst.space.get_type() == param_space_local) {
+    unsigned page_size_bytes = 4096;
+    if (!m_config->m_L1D_TLB_config.disabled()) {
+      page_size_bytes = m_config->m_L1D_TLB_config.get_page_size_bytes();
+    } else if (!m_config->m_L1D_TLB_2MB_config.disabled()) {
+      page_size_bytes = m_config->m_L1D_TLB_2MB_config.get_page_size_bytes();
+    }
+    unsigned num_pages = inst.count_unique_pages(page_size_bytes);
+    if (num_pages > 0) {
+      unsigned bucket = 0;
+      if (num_pages == 1) {
+        bucket = 0;
+      } else if (num_pages <= 3) {
+        bucket = 1;
+      } else if (num_pages <= 7) {
+        bucket = 2;
+      } else if (num_pages <= 15) {
+        bucket = 3;
+      } else if (num_pages <= 31) {
+        bucket = 4;
+      } else {
+        bucket = 5;  // 32+
+      }
+      m_stats->gpgpu_n_warp_mem_inst_trans_hist[bucket]++;
+    }
+  }
 }
 bool shader_core_ctx::can_issue_1block(kernel_info_t &kernel) {
   // Jin: concurrent kernels on one SM

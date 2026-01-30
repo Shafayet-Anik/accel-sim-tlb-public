@@ -16,3 +16,6 @@ compile_commands.json
 .cursorrules
 CLAUDE.md
 TLB_IMPLEMENTATION_PLAN.md
+log_files/
+*.log
+traces

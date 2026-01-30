@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include "../libcuda/gpgpu_context.h"
 #include "cuda-sim/cuda-sim.h"
@@ -472,6 +473,23 @@ void warp_inst_t::generate_mem_accesses() {
         pc, m_accessq.size() - starting_queue_size);
   }
   m_mem_accesses_created = true;
+}
+
+unsigned warp_inst_t::count_unique_pages(unsigned page_size_bytes) const {
+  if (!m_per_scalar_thread_valid || page_size_bytes == 0) return 0;
+  if (m_warp_active_mask.count() == 0) return 0;
+
+  std::set<new_addr_type> pages;
+  for (unsigned thread = 0; thread < m_config->warp_size; thread++) {
+    if (!active(thread)) continue;
+    for (unsigned access = 0; access < MAX_ACCESSES_PER_INSN_PER_THREAD;
+         access++) {
+      new_addr_type addr = m_per_scalar_thread[thread].memreqaddr[access];
+      if (addr == 0) break;
+      pages.insert(addr / page_size_bytes);
+    }
+  }
+  return pages.size();
 }
 
 void warp_inst_t::memory_coalescing_arch(bool is_write,
