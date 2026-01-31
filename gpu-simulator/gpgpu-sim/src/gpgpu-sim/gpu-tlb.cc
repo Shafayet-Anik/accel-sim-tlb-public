@@ -476,6 +476,12 @@ void page_walk_tracker::init(const page_walk_config &config) {
   m_parallel_walks_completed = 0;
   m_walker_utilization_cycles = 0;
 
+  // Initialize new stats
+  m_total_queue_latency = 0;
+  m_total_concurrent_walkers = 0;
+  m_max_queue_depth = 0;
+  m_total_walk_service_time = 0;
+
   // Initialize multi-level PWC statistics
   m_pwc_l1_hits = 0;
   m_pwc_l1_misses = 0;
@@ -623,6 +629,13 @@ unsigned page_walk_tracker::get_num_active_walkers() const {
     }
   }
   return count;
+}
+
+unsigned long long page_walk_tracker::get_queue_full_stalls() const {
+  if (m_walk_queue) {
+    return m_walk_queue->get_queue_full_stalls();
+  }
+  return 0;
 }
 
 // Helper function to get VPN mask for a given level
@@ -783,6 +796,7 @@ void page_walk_tracker::pwc_fill(new_addr_type vpn, unsigned level,
 
 std::list<new_addr_type> page_walk_tracker::cycle(
     unsigned long long current_cycle) {
+
   std::list<new_addr_type> completed_vpns;
 
   // Parallel walker processing
@@ -804,6 +818,11 @@ std::list<new_addr_type> page_walk_tracker::cycle(
 
       // Dequeue request and assign to walker
       page_walk_request req = m_walk_queue->dequeue();
+
+      // Track queue latency
+      unsigned long long latency = current_cycle - req.enqueue_cycle;
+      m_total_queue_latency += latency;
+
       parallel_pending_walk &walker = m_walker_slots[idle_slot];
 
       walker.vpn = req.vpn;
@@ -813,6 +832,7 @@ std::list<new_addr_type> page_walk_tracker::cycle(
       walker.mf = req.mf;
       walker.active = true;
       walker.walker_id = idle_slot;
+      walker.start_cycle = current_cycle;
 
       // Initialize level state
       for (unsigned i = 0; i < 4; i++) {
@@ -902,6 +922,8 @@ std::list<new_addr_type> page_walk_tracker::cycle(
           // Mark walker as idle
           walker.active = false;
           m_parallel_walks_completed++;
+          
+          m_total_walk_service_time += (current_cycle - walker.start_cycle);
         }
       }
     }
@@ -909,6 +931,15 @@ std::list<new_addr_type> page_walk_tracker::cycle(
     // Track utilization
     if (active_walkers > 0) {
       m_walker_utilization_cycles++;
+    }
+    m_total_concurrent_walkers += active_walkers;
+
+    // Track max queue depth
+    if (m_walk_queue) {
+        unsigned current_depth = m_walk_queue->size();
+        if (current_depth > m_max_queue_depth) {
+            m_max_queue_depth = current_depth;
+        }
     }
   }
 
@@ -1597,13 +1628,60 @@ void tlb_tag_array::print(FILE *fp) const {
               m_page_walk_config.get_page_walk_queue_size());
       fprintf(fp, "Memory Ports:          %u\n",
               m_page_walk_config.get_memory_ports());
-      fprintf(fp, "Walks Initiated:       %llu\n",
-              m_page_walk_tracker.get_parallel_walks_initiated());
-      fprintf(fp, "Walks Completed:       %llu\n",
-              m_page_walk_tracker.get_parallel_walks_completed());
-      fprintf(fp, "Active Walkers:        %u\n",
-              m_page_walk_tracker.get_num_active_walkers());
+      fprintf(fp, "  Parallel Walks Initiated: %llu\n",
+           m_page_walk_tracker.get_parallel_walks_initiated());
+      fprintf(fp, "  Parallel Walks Completed: %llu\n",
+           m_page_walk_tracker.get_parallel_walks_completed());
+      fprintf(fp, "  Queue Full Stalls: %llu\n",
+           m_page_walk_tracker.get_queue_full_stalls());
 
+    // New detailed statistics
+    unsigned long long initiated = m_page_walk_tracker.get_parallel_walks_initiated();
+    double avg_q_lat = (initiated > 0) ? 
+        (double)m_page_walk_tracker.m_total_queue_latency / initiated : 0.0;
+    
+    // Use total tracked cycles (approximated by hit/miss/stall counts or just use current cycle if passed, 
+    // but utilization cycles is a decent proxy for "active time")
+    // Better: just average over total utilization cycles to see avg walkers WHEN active
+    double avg_walkers_active = (m_page_walk_tracker.get_walker_utilization_cycles() > 0) ?
+        (double)m_page_walk_tracker.m_total_concurrent_walkers / m_page_walk_tracker.get_walker_utilization_cycles() : 0.0;
+    
+    double avg_service_time = (initiated > 0) ?
+        (double)m_page_walk_tracker.get_total_walk_service_time() / initiated : 0.0;
+        
+    // Just report totals for now as per user request for "breakdown"
+    
+    fprintf(fp, "  Avg Queue Latency: %.2f cycles\n", avg_q_lat);
+    fprintf(fp, "  Avg Page Walk Service Time: %.2f cycles\n", avg_service_time);
+    fprintf(fp, "  Avg Walker Utilization (when active): %.2f walkers\n", avg_walkers_active);
+    fprintf(fp, "  Max Queue Depth: %u\n", m_page_walk_tracker.m_max_queue_depth);
+    
+    fprintf(fp, "\n  --- Translation Latency Breakdown Candidates ---\n");
+    unsigned long long total_service = m_page_walk_tracker.get_total_walk_service_time();
+    unsigned long long total_queue = m_page_walk_tracker.m_total_queue_latency;
+    unsigned long long total_mshr_fail = m_mshr_merge_fail + m_mshr_alloc_fail; // Assuming 1 cycle retry penalty per fail
+    
+    // Let's use the explicit counters we found:
+    // MSHR Merge Fail
+    // MSHR Alloc Fail
+    
+    // We need to calculate percentages based on the sum:
+    // Total = ServiceTime + QueueTime + MSHRFails + (PortStalls if we can get them)
+    // Currently, I can't easily access the "Port Stalls" count variable here (it might be calculated in the print function later).
+    // Let's print the Service Time and Queue Time clearly so the user can sum them with the other stats printed below.
+    
+    fprintf(fp, "  Total Page Walk Service Cycles: %llu\n", total_service);
+    fprintf(fp, "  Total Queue Latency Cycles:     %llu\n", total_queue);
+    fprintf(fp, "  Total MSHR Fail Events:         %llu\n", total_mshr_fail);
+    
+    // Heuristic Breakdown
+    unsigned long long heuristic_total = total_service + total_queue + total_mshr_fail;
+    if (heuristic_total > 0) {
+        fprintf(fp, "  [Approx Breakdown (Service+Queue+MSHRFail)]\n");
+        fprintf(fp, "    Page Walk Service: %.2f%%\n", (double)total_service / heuristic_total * 100.0);
+        fprintf(fp, "    Queueing Delay:    %.2f%%\n", (double)total_queue / heuristic_total * 100.0);
+        fprintf(fp, "    MSHR Failure:      %.2f%%\n", (double)total_mshr_fail / heuristic_total * 100.0);
+    }
       // Walker utilization
       if (m_current_cycle > 0) {
         float utilization =

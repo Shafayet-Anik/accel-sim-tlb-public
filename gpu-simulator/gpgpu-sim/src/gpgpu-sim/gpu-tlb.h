@@ -395,6 +395,15 @@ class page_walk_tracker {
   // Get number of pending walks
   unsigned num_pending_walks() const { return m_pending_walks.size(); }
 
+  // Statistics wrapper
+  unsigned long long get_queue_full_stalls() const;
+  unsigned long long get_total_walk_service_time() const { return m_total_walk_service_time; }
+
+  // Statistics for queueing analysis
+  unsigned long long m_total_queue_latency;
+  unsigned long long m_total_concurrent_walkers;
+  unsigned m_max_queue_depth;
+
   // PWC operations
   bool pwc_lookup(new_addr_type vpn, unsigned level);
   void pwc_fill(new_addr_type vpn, unsigned level, new_addr_type pte_addr,
@@ -470,9 +479,10 @@ class page_walk_tracker {
 
     // Per-level state
     unsigned long long level_start_cycle[4];
-    unsigned long long level_complete_cycle[4];
-    bool level_port_reserved[4];      // Port reservation status per level
-    bool level_pwc_lookup_done[4];    // Flag if PWC lookup performed
+    unsigned long long level_complete_cycle[4]; // When each level completes
+    bool level_port_reserved[4];      // Has port been reserved for this level?
+    bool level_pwc_lookup_done[4];    // Has PWC lookup been performed/skipped?
+    unsigned long long start_cycle; // When the walk actually started (service start)
   };
 
   std::map<new_addr_type, pending_walk> m_pending_walks;
@@ -488,6 +498,7 @@ class page_walk_tracker {
   unsigned long long m_parallel_walks_initiated;
   unsigned long long m_parallel_walks_completed;
   unsigned long long m_walker_utilization_cycles;  // Sum of cycles with active walkers
+  unsigned long long m_total_walk_service_time; // Time from start of service to completion
 
   // Page Walk Cache
   bool m_pwc_enabled;
