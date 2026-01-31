@@ -868,6 +868,8 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
     }
   }
   assert(n < m_running_kernels.size());
+  printf("DEBUG: gpgpu_sim::launch finished for kernel %u\n", kinfo->get_uid());
+  fflush(stdout);
 }
 
 bool gpgpu_sim::can_start_kernel() {
@@ -1999,7 +2001,11 @@ void shader_core_ctx::issue_block2core(kernel_info_t &kernel) {
     start_thread = free_cta_hw_id * padded_cta_size;
     end_thread = start_thread + cta_size;
   } else {
+    printf("DEBUG: calling find_available_hwtid for CTA size %u\n", padded_cta_size);
+    fflush(stdout);
     start_thread = find_available_hwtid(padded_cta_size, true);
+    printf("DEBUG: find_available_hwtid returned %u\n", start_thread);
+    fflush(stdout);
     assert((int)start_thread != -1);
     end_thread = start_thread + cta_size;
     assert(m_occupied_cta_to_hwtid.find(free_cta_hw_id) ==
@@ -2252,6 +2258,12 @@ void gpgpu_sim::cycle() {
       raise(SIGTRAP);  // Debug breakpoint
     }
     gpu_sim_cycle++;
+    
+    // Heartbeat for debugging stalls
+    if (gpu_sim_cycle < 1000 || gpu_sim_cycle % 10000 == 0) {
+        printf("GPGPU-Sim Cycle: %lld\n", gpu_sim_cycle);
+        fflush(stdout);
+    }
 
     if (g_interactive_debugger_enabled) gpgpu_debug();
 
