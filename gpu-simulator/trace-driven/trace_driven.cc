@@ -685,6 +685,12 @@ void trace_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
   // here, we generate memory acessess and set the status if thread (done?)
   if (inst.is_load() || inst.is_store()) {
     inst.generate_mem_accesses();
+    
+    // LatPC Figure 3 Statistic: Count unique pages per warp instruction
+    if (!inst.accessq_empty()) {
+        unsigned unique_pages = inst.count_unique_pages(4096);
+        inc_tlb_translations(unique_pages);
+    }
   }
 }
 

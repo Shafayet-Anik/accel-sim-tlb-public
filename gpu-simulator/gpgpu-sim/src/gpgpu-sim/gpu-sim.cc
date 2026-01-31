@@ -1289,6 +1289,7 @@ bool sst_gpgpu_sim::active() {
 }
 
 void gpgpu_sim::init() {
+  // run_sajid_test();
   // run a CUDA grid on the GPU microarchitecture simulator
   gpu_sim_cycle = 0;
   gpu_sim_insn = 0;

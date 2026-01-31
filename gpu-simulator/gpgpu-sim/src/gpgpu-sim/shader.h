@@ -2077,6 +2077,13 @@ class shader_core_stats : public shader_core_stats_pod {
   friend class scheduler_unit;
   friend class TwoLevelScheduler;
   friend class LooseRoundRobbinScheduler;
+  
+  // New Statistic for LatPC Figure 3
+ public:
+  std::map<unsigned, unsigned long long> m_translations_per_warp_inst_dist;
+  void inc_tlb_translations(unsigned count) {
+      if (count > 0) m_translations_per_warp_inst_dist[count]++;
+  }
 };
 
 class memory_config;
@@ -2460,6 +2467,10 @@ class shader_core_ctx : public core_t {
   void incnon_rf_operands(unsigned active_count) {
     m_stats->m_non_rf_operands[m_sid] =
         m_stats->m_non_rf_operands[m_sid] + active_count;
+  }
+  
+  void inc_tlb_translations(unsigned count) {
+      if (m_stats) m_stats->inc_tlb_translations(count);
   }
 
   void incspactivelanes_stat(unsigned active_count) {
