@@ -1126,6 +1126,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mshr_merge_fail = 0;
   m_mshr_alloc_fail = 0;
   m_port_stalls = 0;
+  m_total_tlb_reservation_cycles = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
 
@@ -1210,6 +1211,14 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     assert(reserved);  // Should always succeed after port_available() check
   }
 
+  // Tracking TLB Reservation Cycle
+  if (mf->get_tlb_request_cycle() == 0) {
+    mf->set_tlb_request_cycle(cycle);
+  } else {
+    // This is a retry or subsequent access for the same request
+    // We will calculate latency when it returns a non-fail status
+  }
+
   // Update access count
   m_access_count++;
 
@@ -1221,6 +1230,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     m_entries[entry_idx].m_last_access_time = cycle;
     m_hit_count++;
     update_stats(true, false, false);
+    
+    // Accumulate reservation latency
+    if (mf->get_tlb_request_cycle() > 0) {
+       m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+       // Reset to avoid double counting if for some reason accessed again (unlikely for Hit)
+       // mf->set_tlb_request_cycle(0); // Keep it just in case useful for other stats
+    }
     return TLB_HIT;
   }
 
@@ -1242,6 +1258,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // Return hit since we got the translation
       m_hit_count++;
       update_stats(true, false, false);
+      
+      // Accumulate reservation latency
+      if (mf->get_tlb_request_cycle() > 0) {
+         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
       return TLB_HIT;
     }
   }
@@ -1258,6 +1279,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_mshr_hits++;
       m_stall_count++;
       update_stats(false, false, true);
+      
+      // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
+      if (mf->get_tlb_request_cycle() > 0) {
+         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
       return TLB_MISS_PENDING;
 
     } else if (!mshr_hit && mshr_avail) {
@@ -1291,6 +1317,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       }
 
       update_stats(false, true, false);
+      
+      // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
+      if (mf->get_tlb_request_cycle() > 0) {
+         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
       return TLB_MISS_PENDING;
 
     } else {
@@ -1310,6 +1341,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_page_walk_tracker.add_pending_request(vpn, mf);
       m_stall_count++;
       update_stats(false, false, true);
+      
+      // Accumulate reservation latency
+      if (mf->get_tlb_request_cycle() > 0) {
+         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
       return TLB_MISS_PENDING;
     }
 
@@ -1342,6 +1378,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     }
 
     update_stats(false, true, false);
+    
+    // Accumulate reservation latency
+    if (mf->get_tlb_request_cycle() > 0) {
+       m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+    }
     return TLB_MISS;
   }
 }
@@ -1659,28 +1700,20 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\n  --- Translation Latency Breakdown Candidates ---\n");
     unsigned long long total_service = m_page_walk_tracker.get_total_walk_service_time();
     unsigned long long total_queue = m_page_walk_tracker.m_total_queue_latency;
-    unsigned long long total_mshr_fail = m_mshr_merge_fail + m_mshr_alloc_fail; // Assuming 1 cycle retry penalty per fail
-    
-    // Let's use the explicit counters we found:
-    // MSHR Merge Fail
-    // MSHR Alloc Fail
-    
-    // We need to calculate percentages based on the sum:
-    // Total = ServiceTime + QueueTime + MSHRFails + (PortStalls if we can get them)
-    // Currently, I can't easily access the "Port Stalls" count variable here (it might be calculated in the print function later).
-    // Let's print the Service Time and Queue Time clearly so the user can sum them with the other stats printed below.
+    // Use measured reservation cycles instead of heuristic
+    unsigned long long total_mshr_fail_cycles = m_total_tlb_reservation_cycles; 
     
     fprintf(fp, "  Total Page Walk Service Cycles: %llu\n", total_service);
     fprintf(fp, "  Total Queue Latency Cycles:     %llu\n", total_queue);
-    fprintf(fp, "  Total MSHR Fail Events:         %llu\n", total_mshr_fail);
+    fprintf(fp, "  Total TLB Reservation Cycles:   %llu\n", total_mshr_fail_cycles);
     
     // Heuristic Breakdown
-    unsigned long long heuristic_total = total_service + total_queue + total_mshr_fail;
+    unsigned long long heuristic_total = total_service + total_queue + total_mshr_fail_cycles;
     if (heuristic_total > 0) {
-        fprintf(fp, "  [Approx Breakdown (Service+Queue+MSHRFail)]\n");
+        fprintf(fp, "  [Approx Breakdown (Service+Queue+Reservation)]\n");
         fprintf(fp, "    Page Walk Service: %.2f%%\n", (double)total_service / heuristic_total * 100.0);
         fprintf(fp, "    Queueing Delay:    %.2f%%\n", (double)total_queue / heuristic_total * 100.0);
-        fprintf(fp, "    MSHR Failure:      %.2f%%\n", (double)total_mshr_fail / heuristic_total * 100.0);
+        fprintf(fp, "    MSHR Failure:      %.2f%%\n", (double)total_mshr_fail_cycles / heuristic_total * 100.0);
     }
       // Walker utilization
       if (m_current_cycle > 0) {

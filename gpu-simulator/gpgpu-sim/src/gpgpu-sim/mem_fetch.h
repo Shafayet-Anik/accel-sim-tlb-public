@@ -108,6 +108,9 @@ class mem_fetch {
   unsigned get_icnt_receive_time() const { return m_icnt_receive_time; }
   unsigned long long get_streamID() const { return m_streamID; }
 
+  void set_tlb_request_cycle(unsigned long long cycle) { m_tlb_request_cycle = cycle; }
+  unsigned long long get_tlb_request_cycle() const { return m_tlb_request_cycle; }
+
   enum mem_access_type get_access_type() const { return m_access.get_type(); }
   const active_mask_t &get_access_warp_mask() const {
     return m_access.get_warp_mask();
@@ -166,6 +169,7 @@ class mem_fetch {
   warp_inst_t m_inst;
 
   unsigned long long m_streamID;
+  unsigned long long m_tlb_request_cycle; // Cycle when first TLB request was made
 
   static unsigned sm_next_mf_request_uid;
 

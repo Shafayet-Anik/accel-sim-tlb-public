@@ -736,6 +736,7 @@ class tlb_tag_array {
   unsigned long long m_mshr_alloc_fail;
   // Port contention statistics
   unsigned long long m_port_stalls;
+  unsigned long long m_total_tlb_reservation_cycles; // Accumulated latency for reservation (queueing + conflicts)
 
   // Current cycle
   unsigned long long m_current_cycle;
