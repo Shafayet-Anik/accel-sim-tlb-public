@@ -43,6 +43,7 @@
 #include <list>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1795,6 +1796,9 @@ struct shader_core_stats_pod {
   unsigned *m_num_tlb_stall_port_busy;
   unsigned *m_num_tlb_stall_pwq_full;
   unsigned *m_num_tlb_stall_other;
+  unsigned long long *m_num_tlb_page_walk_service_cycles;
+  unsigned long long *m_num_tlb_page_walk_queue_cycles;
+  unsigned long long *m_num_tlb_reservation_cycles;
   unsigned long long gpgpu_n_warp_mem_inst_trans_hist[6];
   unsigned *m_num_sfu_committed;
   unsigned *m_num_tensor_core_committed;
@@ -1932,6 +1936,12 @@ class shader_core_stats : public shader_core_stats_pod {
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_num_tlb_stall_other =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
+    m_num_tlb_page_walk_service_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_tlb_page_walk_queue_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_tlb_reservation_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
     m_active_sp_lanes =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_active_sfu_lanes =
@@ -2020,6 +2030,9 @@ class shader_core_stats : public shader_core_stats_pod {
     free(m_num_tlb_stall_port_busy);
     free(m_num_tlb_stall_pwq_full);
     free(m_num_tlb_stall_other);
+    free(m_num_tlb_page_walk_service_cycles);
+    free(m_num_tlb_page_walk_queue_cycles);
+    free(m_num_tlb_reservation_cycles);
     free(m_num_sfu_committed);
     free(m_num_tensor_core_committed);
     free(m_num_mem_committed);
@@ -2057,6 +2070,42 @@ class shader_core_stats : public shader_core_stats_pod {
     return m_shader_warp_slot_issue_distro;
   }
 
+  unsigned get_num_shader() const { return m_config->num_shader(); }
+
+  unsigned long long get_total_warp_insts() const {
+    unsigned long long total = 0;
+    if (!m_num_sim_winsn) return 0;
+    for (unsigned i = 0; i < m_config->num_shader(); i++) {
+      total += m_num_sim_winsn[i];
+    }
+    return total;
+  }
+
+  unsigned long long get_total_thread_insts() const {
+    unsigned long long total = 0;
+    if (!m_num_sim_insn) return 0;
+    for (unsigned i = 0; i < m_config->num_shader(); i++) {
+      total += m_num_sim_insn[i];
+    }
+    return total;
+  }
+
+  void record_unique_tlb_vpn_4kb(new_addr_type vpn) {
+    m_unique_tlb_vpn_4kb.insert(vpn);
+  }
+
+  size_t get_unique_tlb_vpn_4kb_count() const {
+    return m_unique_tlb_vpn_4kb.size();
+  }
+
+  void set_gpu_tot_sim_insn(unsigned long long total_insn) {
+    m_gpu_tot_sim_insn = total_insn;
+  }
+
+  unsigned long long get_gpu_tot_sim_insn() const {
+    return m_gpu_tot_sim_insn;
+  }
+
  private:
   const shader_core_config *m_config;
 
@@ -2084,6 +2133,10 @@ class shader_core_stats : public shader_core_stats_pod {
   void inc_tlb_translations(unsigned count) {
       if (count > 0) m_translations_per_warp_inst_dist[count]++;
   }
+
+ private:
+  std::unordered_set<new_addr_type> m_unique_tlb_vpn_4kb;
+  unsigned long long m_gpu_tot_sim_insn = 0;
 };
 
 class memory_config;

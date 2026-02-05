@@ -1127,6 +1127,9 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mshr_alloc_fail = 0;
   m_port_stalls = 0;
   m_total_tlb_reservation_cycles = 0;
+  m_last_total_walk_service_cycles = 0;
+  m_last_total_queue_latency_cycles = 0;
+  m_last_total_tlb_reservation_cycles = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
 
@@ -1198,6 +1201,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
   new_addr_type vpn = get_vpn(vaddr);
+
+  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0) {
+    m_stats->record_unique_tlb_vpn_4kb(vpn);
+  }
 
   // Step 0: Check port availability (before any TLB access)
   if (m_bandwidth_mgmt && !m_bandwidth_mgmt->port_available()) {
@@ -1456,6 +1463,35 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
   // Process page walks
   std::list<new_addr_type> completed_vpns =
       m_page_walk_tracker.cycle(current_cycle);
+  // Track global L1D 4KB translation-latency candidates only.
+  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0 &&
+      m_stats->m_num_tlb_page_walk_service_cycles &&
+      m_stats->m_num_tlb_page_walk_queue_cycles &&
+      m_stats->m_num_tlb_reservation_cycles) {
+    unsigned long long total_walk_service_cycles =
+        m_page_walk_tracker.get_total_walk_service_time();
+    unsigned long long total_queue_latency_cycles =
+        m_page_walk_tracker.m_total_queue_latency;
+    unsigned long long total_tlb_reservation_cycles =
+        m_total_tlb_reservation_cycles;
+
+    if (total_walk_service_cycles >= m_last_total_walk_service_cycles) {
+      m_stats->m_num_tlb_page_walk_service_cycles[m_core_id] +=
+          (total_walk_service_cycles - m_last_total_walk_service_cycles);
+    }
+    if (total_queue_latency_cycles >= m_last_total_queue_latency_cycles) {
+      m_stats->m_num_tlb_page_walk_queue_cycles[m_core_id] +=
+          (total_queue_latency_cycles - m_last_total_queue_latency_cycles);
+    }
+    if (total_tlb_reservation_cycles >= m_last_total_tlb_reservation_cycles) {
+      m_stats->m_num_tlb_reservation_cycles[m_core_id] +=
+          (total_tlb_reservation_cycles - m_last_total_tlb_reservation_cycles);
+    }
+
+    m_last_total_walk_service_cycles = total_walk_service_cycles;
+    m_last_total_queue_latency_cycles = total_queue_latency_cycles;
+    m_last_total_tlb_reservation_cycles = total_tlb_reservation_cycles;
+  }
 
   // Fill TLB for completed page walks
   for (auto vpn : completed_vpns) {
@@ -1491,8 +1527,14 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
 }
 
 void tlb_tag_array::print(FILE *fp) const {
-  fprintf(fp, "\n============= %s Statistics (Core %u) =============\n",
-          m_name.c_str(), m_core_id);
+  // Shared TLBs are global structures, so avoid showing a misleading core id.
+  if (m_name.find("SHARED") != std::string::npos) {
+    fprintf(fp, "\n============= %s Statistics =============\n",
+            m_name.c_str());
+  } else {
+    fprintf(fp, "\n============= %s Statistics (Core %u) =============\n",
+            m_name.c_str(), m_core_id);
+  }
   fprintf(fp, "Total Accesses:  %llu\n", m_access_count);
   fprintf(fp, "Total Hits:      %llu\n", m_hit_count);
   fprintf(fp, "Total Misses:    %llu\n", m_miss_count);
@@ -1514,6 +1556,23 @@ void tlb_tag_array::print(FILE *fp) const {
       float l2_hit_rate = (float)m_l2_hit_count / (float)m_miss_count;
       fprintf(fp, "L2 Hit Rate:     %.4f (%.2f%%) [of L1 misses]\n",
               l2_hit_rate, l2_hit_rate * 100.0f);
+    }
+
+    if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+      unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
+      if (total_thread_insts > 0) {
+        double mpki =
+            (double)m_miss_count / (double)total_thread_insts * 1000.0;
+        fprintf(fp, "MPKI:            %.4f\n", mpki);
+        fprintf(fp, "MPKI_Denom_Thread_Insts: %llu\n", total_thread_insts);
+      }
+      unsigned long long total_gpu_insn = m_stats->get_gpu_tot_sim_insn();
+      if (total_gpu_insn > 0) {
+        double mpki_gpu =
+            (double)m_miss_count / (double)total_gpu_insn * 1000.0;
+        fprintf(fp, "MPKI_GpuTotSimInsn: %.4f\n", mpki_gpu);
+        fprintf(fp, "MPKI_Denom_GpuTotSimInsn: %llu\n", total_gpu_insn);
+      }
     }
   }
 
