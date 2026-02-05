@@ -1353,6 +1353,9 @@ PowerscalingCoefficients *gpgpu_sim::get_scaling_coeffs() {
 }
 
 void gpgpu_sim::print_stats(unsigned long long streamID) {
+  if (m_shader_stats) {
+    m_shader_stats->set_gpu_tot_sim_insn(gpu_tot_sim_insn + gpu_sim_insn);
+  }
   gpgpu_ctx->stats->ptx_file_line_stats_write_file();
   gpu_print_stat(streamID);
 

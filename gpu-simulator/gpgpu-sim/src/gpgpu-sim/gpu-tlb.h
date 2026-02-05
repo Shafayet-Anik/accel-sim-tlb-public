@@ -737,6 +737,9 @@ class tlb_tag_array {
   // Port contention statistics
   unsigned long long m_port_stalls;
   unsigned long long m_total_tlb_reservation_cycles; // Accumulated latency for reservation (queueing + conflicts)
+  unsigned long long m_last_total_walk_service_cycles;
+  unsigned long long m_last_total_queue_latency_cycles;
+  unsigned long long m_last_total_tlb_reservation_cycles;
 
   // Current cycle
   unsigned long long m_current_cycle;

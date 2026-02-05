@@ -745,6 +745,11 @@ void shader_core_stats::print(FILE *fout) const {
     fprintf(fout, "WS%d:%d\t", i, dual_issue_nums[i]);
   fprintf(fout, "\n");
 
+  bool has_global_translation_latency_breakdown = false;
+  unsigned long long total_page_walk_service_cycles = 0;
+  unsigned long long total_page_walk_queue_cycles = 0;
+  unsigned long long total_tlb_reservation_cycles = 0;
+
   // TLB Statistics
   if (m_num_tlb_accesses) {
     unsigned total_accesses = 0;
@@ -771,6 +776,12 @@ void shader_core_stats::print(FILE *fout) const {
         total_stall_pwq_full += m_num_tlb_stall_pwq_full[i];
       if (m_num_tlb_stall_other)
         total_stall_other += m_num_tlb_stall_other[i];
+      if (m_num_tlb_page_walk_service_cycles)
+        total_page_walk_service_cycles += m_num_tlb_page_walk_service_cycles[i];
+      if (m_num_tlb_page_walk_queue_cycles)
+        total_page_walk_queue_cycles += m_num_tlb_page_walk_queue_cycles[i];
+      if (m_num_tlb_reservation_cycles)
+        total_tlb_reservation_cycles += m_num_tlb_reservation_cycles[i];
     }
 
     if (total_accesses > 0) {
@@ -791,6 +802,7 @@ void shader_core_stats::print(FILE *fout) const {
       fprintf(fout, "gpgpu_n_tlb_stall_pwq_full = %u\n",
               total_stall_pwq_full);
       fprintf(fout, "gpgpu_n_tlb_stall_other = %u\n", total_stall_other);
+      has_global_translation_latency_breakdown = true;
       if (total_stalls > 0) {
         fprintf(fout, "gpgpu_n_tlb_stall_ptw_pct = %.4f\n",
                 (float)total_stall_ptw / (float)total_stalls * 100);
@@ -801,6 +813,35 @@ void shader_core_stats::print(FILE *fout) const {
       }
       fprintf(fout, "==================================================\n");
     }
+  }
+
+
+   if (has_global_translation_latency_breakdown) {
+    fprintf(fout,
+            "\n============= Address Translation Latency Breakdown =============\n");
+    fprintf(fout, "gpgpu_n_total_page_walk_service_cycles = %llu\n",
+            total_page_walk_service_cycles);
+    fprintf(fout, "gpgpu_n_total_page_walk_queue_cycles = %llu\n",
+            total_page_walk_queue_cycles);
+    fprintf(fout, "gpgpu_n_total_tlb_reservation_cycles = %llu\n",
+            total_tlb_reservation_cycles);
+
+    unsigned long long total_translation_candidates =
+        total_page_walk_service_cycles + total_page_walk_queue_cycles +
+        total_tlb_reservation_cycles;
+    if (total_translation_candidates > 0) {
+      fprintf(fout, "gpgpu_n_tlb_page_walk_service_pct = %.4f\n",
+              (double)total_page_walk_service_cycles /
+                  (double)total_translation_candidates * 100.0);
+      fprintf(fout, "gpgpu_n_tlb_page_walk_queue_pct = %.4f\n",
+              (double)total_page_walk_queue_cycles /
+                  (double)total_translation_candidates * 100.0);
+      fprintf(fout, "gpgpu_n_tlb_reservation_pct = %.4f\n",
+              (double)total_tlb_reservation_cycles /
+                  (double)total_translation_candidates * 100.0);
+    }
+    fprintf(fout,
+            "=================================================================\n");
   }
 
   // Warp memory instruction address translation histogram
@@ -848,6 +889,21 @@ void shader_core_stats::print(FILE *fout) const {
               "===============================================================\n");
     }
   }
+
+  size_t unique_vpns_4kb = get_unique_tlb_vpn_4kb_count();
+  if (unique_vpns_4kb > 0) {
+    unsigned long long footprint_bytes =
+        (unsigned long long)unique_vpns_4kb * 4096ull;
+    fprintf(fout,
+            "\n============= Memory Footprint (4KB Pages) =============\n");
+    fprintf(fout, "gpgpu_n_unique_vpn_4kb = %zu\n", unique_vpns_4kb);
+    fprintf(fout, "gpgpu_mem_footprint_bytes = %llu\n", footprint_bytes);
+    fprintf(fout, "gpgpu_mem_footprint_MB = %.4f\n",
+            (double)footprint_bytes / (1024.0 * 1024.0));
+    fprintf(fout,
+            "========================================================\n");
+  }
+
 
   m_outgoing_traffic_stats->print(fout);
   m_incoming_traffic_stats->print(fout);
