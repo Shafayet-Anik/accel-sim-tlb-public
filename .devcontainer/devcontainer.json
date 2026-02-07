@@ -1,4 +1,12 @@
 {
-    "name": "CUDA 12.8",
-    "image": "ghcr.io/accel-sim/accel-sim-framework:Ubuntu-24.04-cuda-12.8"
+    "name": "CUDA 12.8 - Accel-Sim",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "runArgs": [
+        "--init",
+        "--platform=linux/amd64"
+    ],
+    "workspaceFolder": "/workspaces/accel-sim-tlb",
+    "postCreateCommand": "echo 'Dev container ready!'"
 }
