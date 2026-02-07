@@ -998,7 +998,8 @@ void exec_gpgpu_sim::createSIMTCluster() {
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_config, 0,
                                  m_shader_stats);
-
+    // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
+    m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1008,7 +1009,8 @@ void exec_gpgpu_sim::createSIMTCluster() {
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB_2MB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_2MB_config, 0,
                                      m_shader_stats);
-
+    // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
+    m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1032,7 +1034,8 @@ void sst_gpgpu_sim::createSIMTCluster() {
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_config, 0,
                                  m_shader_stats);
-
+    // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
+    m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1042,7 +1045,8 @@ void sst_gpgpu_sim::createSIMTCluster() {
     // Use core_id = 0 for shared L2 TLB (not per-core)
     m_L2_TLB_2MB = new tlb_tag_array(TLB_name, m_shader_config->m_L2_TLB_2MB_config, 0,
                                      m_shader_stats);
-
+    // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
+    m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];

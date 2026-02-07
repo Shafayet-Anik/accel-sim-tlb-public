@@ -1271,10 +1271,20 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
       return TLB_HIT;
+    } else {
+      // L2 TLB MISS - forward to L2 to initiate page walk
+      // L2 will handle the miss, initiate page walk, and eventually fill both L2 and L1
+      // L1 should NEVER initiate page walks when L2 exists - only L2 should
+      enum tlb_request_status l2_miss_status = m_l2_tlb->access(vaddr, mf, cycle);
+      
+      // ALWAYS return after delegating to L2 - L1 never does page walks when L2 exists
+      m_stall_count++;
+      update_stats(false, false, true);
+      return l2_miss_status;
     }
   }
 
-  // L1 and L2 miss - handle with MSHR if enabled
+  // TLB MISS - check L2 TLB if available
   if (m_mshrs) {
     // MSHR-based miss handling
     bool mshr_hit = m_mshrs->probe(vpn);
@@ -1297,6 +1307,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // MSHR MISS: Allocate new entry and start page walk
       m_mshrs->add(vpn, mf);
       m_miss_count++;
+
 
       // Initiate page walk (parallel if enabled, otherwise sequential)
       if (m_page_walk_config.is_enabled()) {

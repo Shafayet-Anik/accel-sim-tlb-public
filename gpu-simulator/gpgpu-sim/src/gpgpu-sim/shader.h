@@ -110,6 +110,7 @@ class shd_warp_t {
     m_inst_in_pipeline = 0;
     reset();
   }
+  virtual ~shd_warp_t() {}
   void reset() {
     assert(m_stores_outstanding == 0);
     assert(m_inst_in_pipeline == 0);

@@ -640,10 +640,10 @@ void shader_core_stats::print(FILE *fout) const {
   fprintf(fout, "gpgpu_n_tex_insn = %d\n", gpgpu_n_tex_insn);
   fprintf(fout, "gpgpu_n_const_mem_insn = %d\n", gpgpu_n_const_insn);
   fprintf(fout, "gpgpu_n_param_mem_insn = %d\n", gpgpu_n_param_insn);
-  
+
   fprintf(fout, "\n--- Translations per Warp Instruction (LatPC Fig 3) ---\n");
-  for (auto const& [translations, count] : m_translations_per_warp_inst_dist) {
-      fprintf(fout, "Translations[%u]: %llu\n", translations, count);
+  for (auto const &[translations, count] : m_translations_per_warp_inst_dist) {
+    fprintf(fout, "Translations[%u]: %llu\n", translations, count);
   }
   fprintf(fout, "--------------------------------------------------------\n");
 
@@ -774,8 +774,7 @@ void shader_core_stats::print(FILE *fout) const {
         total_stall_port_busy += m_num_tlb_stall_port_busy[i];
       if (m_num_tlb_stall_pwq_full)
         total_stall_pwq_full += m_num_tlb_stall_pwq_full[i];
-      if (m_num_tlb_stall_other)
-        total_stall_other += m_num_tlb_stall_other[i];
+      if (m_num_tlb_stall_other) total_stall_other += m_num_tlb_stall_other[i];
       if (m_num_tlb_page_walk_service_cycles)
         total_page_walk_service_cycles += m_num_tlb_page_walk_service_cycles[i];
       if (m_num_tlb_page_walk_queue_cycles)
@@ -799,8 +798,7 @@ void shader_core_stats::print(FILE *fout) const {
               total_stall_mshr_fail);
       fprintf(fout, "gpgpu_n_tlb_stall_port_busy = %u\n",
               total_stall_port_busy);
-      fprintf(fout, "gpgpu_n_tlb_stall_pwq_full = %u\n",
-              total_stall_pwq_full);
+      fprintf(fout, "gpgpu_n_tlb_stall_pwq_full = %u\n", total_stall_pwq_full);
       fprintf(fout, "gpgpu_n_tlb_stall_other = %u\n", total_stall_other);
       has_global_translation_latency_breakdown = true;
       if (total_stalls > 0) {
@@ -815,10 +813,10 @@ void shader_core_stats::print(FILE *fout) const {
     }
   }
 
-
-   if (has_global_translation_latency_breakdown) {
+  if (has_global_translation_latency_breakdown) {
     fprintf(fout,
-            "\n============= Address Translation Latency Breakdown =============\n");
+            "\n============= Address Translation Latency Breakdown "
+            "=============\n");
     fprintf(fout, "gpgpu_n_total_page_walk_service_cycles = %llu\n",
             total_page_walk_service_cycles);
     fprintf(fout, "gpgpu_n_total_page_walk_queue_cycles = %llu\n",
@@ -840,8 +838,9 @@ void shader_core_stats::print(FILE *fout) const {
               (double)total_tlb_reservation_cycles /
                   (double)total_translation_candidates * 100.0);
     }
-    fprintf(fout,
-            "=================================================================\n");
+    fprintf(
+        fout,
+        "=================================================================\n");
   }
 
   // Warp memory instruction address translation histogram
@@ -867,26 +866,27 @@ void shader_core_stats::print(FILE *fout) const {
               gpgpu_n_warp_mem_inst_trans_hist[4]);
       fprintf(fout, "gpgpu_n_warp_mem_inst_trans_32p = %llu\n",
               gpgpu_n_warp_mem_inst_trans_hist[5]);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_1_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[0] / (double)total *
-                  100.0);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_2_3_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[1] / (double)total *
-                  100.0);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_4_7_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[2] / (double)total *
-                  100.0);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_8_15_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[3] / (double)total *
-                  100.0);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_16_31_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[4] / (double)total *
-                  100.0);
-      fprintf(fout, "gpgpu_n_warp_mem_inst_trans_32p_pct = %.4f\n",
-              (double)gpgpu_n_warp_mem_inst_trans_hist[5] / (double)total *
-                  100.0);
-      fprintf(fout,
-              "===============================================================\n");
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_1_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[0] / (double)total * 100.0);
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_2_3_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[1] / (double)total * 100.0);
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_4_7_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[2] / (double)total * 100.0);
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_8_15_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[3] / (double)total * 100.0);
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_16_31_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[4] / (double)total * 100.0);
+      fprintf(
+          fout, "gpgpu_n_warp_mem_inst_trans_32p_pct = %.4f\n",
+          (double)gpgpu_n_warp_mem_inst_trans_hist[5] / (double)total * 100.0);
+      fprintf(
+          fout,
+          "===============================================================\n");
     }
   }
 
@@ -900,10 +900,8 @@ void shader_core_stats::print(FILE *fout) const {
     fprintf(fout, "gpgpu_mem_footprint_bytes = %llu\n", footprint_bytes);
     fprintf(fout, "gpgpu_mem_footprint_MB = %.4f\n",
             (double)footprint_bytes / (1024.0 * 1024.0));
-    fprintf(fout,
-            "========================================================\n");
+    fprintf(fout, "========================================================\n");
   }
-
 
   m_outgoing_traffic_stats->print(fout);
   m_incoming_traffic_stats->print(fout);
@@ -1199,8 +1197,8 @@ void exec_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
 
     // LatPC Figure 3 Statistic: Count unique pages per warp instruction
     if (!inst.accessq_empty()) {
-        unsigned unique_pages = inst.count_unique_pages(4096);
-        inc_tlb_translations(unique_pages);
+      unsigned unique_pages = inst.count_unique_pages(4096);
+      inc_tlb_translations(unique_pages);
     }
   }
 }
@@ -1283,7 +1281,8 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
       // Check for the case that the LDGSTSs monitored have finished when
       // encountering the DEPBAR instruction
       for (size_t i = 0; i < end_group; i++) {
-        for (size_t j = 0; j < m_warp[warp_id]->m_ldgdepbar_buf[i].size(); j++) {
+        for (size_t j = 0; j < m_warp[warp_id]->m_ldgdepbar_buf[i].size();
+             j++) {
           if (m_warp[warp_id]->m_ldgdepbar_buf[i][j].pc !=
               static_cast<address_type>(-1)) {
             done_flag = false;
@@ -1714,7 +1713,7 @@ void scheduler_unit::cycle() {
     if (issued) {
       // This might be a bit inefficient, but we need to maintain
       // two ordered list for proper scheduler execution.
-      // We could remove the need for this loop by associating a
+      // removed previous debug print code for Core 0 loop (if any remaining) a
       // supervised_is index with each entry in the
       // m_next_cycle_prioritized_warps vector. For now, just run through until
       // you find the right warp_id
@@ -2069,7 +2068,8 @@ void shader_core_ctx::unset_depbar(const warp_inst_t &inst) {
   if (end_group > max_groups) end_group = max_groups;
 
   if (inst.m_is_ldgsts) {
-    for (size_t i = 0; i < m_warp[inst.warp_id()]->m_ldgdepbar_buf.size(); i++) {
+    for (size_t i = 0; i < m_warp[inst.warp_id()]->m_ldgdepbar_buf.size();
+         i++) {
       for (size_t j = 0; j < m_warp[inst.warp_id()]->m_ldgdepbar_buf[i].size();
            j++) {
         if (m_warp[inst.warp_id()]->m_ldgdepbar_buf[i][j].pc == inst.pc) {
@@ -2328,8 +2328,8 @@ void ldst_unit::L1_latency_queue_cycle() {
       if (m_L1D_TLB != NULL) {
         enum tlb_request_status tlb_status =
             m_L1D_TLB->access(access_addr, mf_next,
-                             m_core->get_gpu()->gpu_sim_cycle +
-                                 m_core->get_gpu()->gpu_tot_sim_cycle);
+                              m_core->get_gpu()->gpu_sim_cycle +
+                                  m_core->get_gpu()->gpu_tot_sim_cycle);
 
         if (tlb_status == TLB_HIT) {
           // TLB hit: translate address for L1D access
@@ -2917,8 +2917,8 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
   if (!m_config->m_L1D_TLB_config.disabled()) {
     char TLB_name[STRSIZE];
     snprintf(TLB_name, STRSIZE, "L1D_TLB_4KB_%03d", m_sid);
-    m_L1D_TLB = new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_config, m_sid,
-                                   m_stats);
+    m_L1D_TLB =
+        new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_config, m_sid, m_stats);
     // Set page walk configuration if enabled
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB->set_page_walk_config(m_config->m_page_walk_config);
@@ -2932,7 +2932,7 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
     char TLB_name[STRSIZE];
     snprintf(TLB_name, STRSIZE, "L1D_TLB_2MB_%03d", m_sid);
     m_L1D_TLB_2MB = new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_2MB_config,
-                                       m_sid, m_stats);
+                                      m_sid, m_stats);
     // Set page walk configuration if enabled
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB_2MB->set_page_walk_config(m_config->m_page_walk_config);
