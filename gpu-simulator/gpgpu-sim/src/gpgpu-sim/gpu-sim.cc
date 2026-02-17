@@ -1821,15 +1821,6 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
     unsigned page_size_bytes = get_translation_page_size_bytes();
     unsigned num_pages = inst.count_unique_pages(page_size_bytes);
 
-    if (warp_mem_inst_seq >= 30000 && warp_mem_inst_seq <= 31000) {
-      fprintf(stderr,
-              "WMI %llu warp=%u dyn=%u pages=%u active=%u size=%u space=%u op=%u\n",
-              warp_mem_inst_seq, inst.warp_id(), inst.dynamic_warp_id(),
-              num_pages, inst.active_count(), inst.data_size,
-              (unsigned)inst.space.get_type(), (unsigned)inst.op);
-      inst.print_insn(stderr);
-      fprintf(stderr, "\n");
-    }
 
     if (num_pages > 0) {
       unsigned bucket = 0;
