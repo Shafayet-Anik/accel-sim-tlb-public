@@ -1268,7 +1268,8 @@ void exec_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
 
     // LatPC Figure 3 Statistic: Count unique pages per warp instruction
     if (!inst.accessq_empty()) {
-      unsigned unique_pages = inst.count_unique_pages(4096);
+      unsigned page_size_bytes = get_translation_page_size_bytes();
+      unsigned unique_pages = inst.count_unique_pages(page_size_bytes);
       inc_tlb_translations(unique_pages);
     }
   }
@@ -2107,6 +2108,34 @@ void ldst_unit::print_tlb_stats(FILE *fp) {
   }
 }
 
+tlb_tag_array *ldst_unit::get_active_data_tlb(new_addr_type vaddr) const {
+  if (m_L1D_TLB == NULL) {
+    return m_L1D_TLB_2MB;
+  }
+  if (m_L1D_TLB_2MB == NULL) {
+    return m_L1D_TLB;
+  }
+
+  // If a huge-page translation exists (or is already in-flight), keep using it.
+  enum tlb_request_status huge_page_probe = m_L1D_TLB_2MB->probe(vaddr);
+  if (huge_page_probe == TLB_HIT || huge_page_probe == TLB_MISS_PENDING) {
+    return m_L1D_TLB_2MB;
+  }
+
+  // Otherwise default to 4KB translation.
+  return m_L1D_TLB;
+}
+
+unsigned ldst_unit::get_active_tlb_page_size_bytes() const {
+  if (m_L1D_TLB != NULL) {
+    return get_page_size_info(m_L1D_TLB->get_page_size_type()).size_bytes;
+  }
+  if (m_L1D_TLB_2MB != NULL) {
+    return get_page_size_info(m_L1D_TLB_2MB->get_page_size_type()).size_bytes;
+  }
+  return 0;
+}
+
 void ldst_unit::get_cache_stats(cache_stats &cs) {
   // Adds stats to 'cs' from each cache
   if (m_L1D) cs += m_L1D->get_stats();
@@ -2396,15 +2425,16 @@ void ldst_unit::L1_latency_queue_cycle() {
 
       // TLB lookup if enabled
       new_addr_type access_addr = mf_next->get_addr();
-      if (m_L1D_TLB != NULL) {
+      tlb_tag_array *active_tlb = get_active_data_tlb(access_addr);
+      if (active_tlb != NULL) {
         enum tlb_request_status tlb_status =
-            m_L1D_TLB->access(access_addr, mf_next,
-                              m_core->get_gpu()->gpu_sim_cycle +
-                                  m_core->get_gpu()->gpu_tot_sim_cycle);
+            active_tlb->access(access_addr, mf_next,
+                               m_core->get_gpu()->gpu_sim_cycle +
+                                   m_core->get_gpu()->gpu_tot_sim_cycle);
 
         if (tlb_status == TLB_HIT) {
           // TLB hit: translate address for L1D access
-          access_addr = m_L1D_TLB->translate(access_addr);
+          access_addr = active_tlb->translate(access_addr);
         } else {
           // TLB miss, pending, or MSHR full: stall this request
           // Handles: TLB_MISS, TLB_MISS_PENDING, TLB_RESERVATION_FAIL
@@ -3267,10 +3297,10 @@ void ldst_unit::cycle() {
     m_L1D->cycle();
 
     // Process TLB page walks before L1 queue cycle
-    if (m_L1D_TLB != NULL) {
-      m_L1D_TLB->cycle(m_core->get_gpu()->gpu_sim_cycle +
-                       m_core->get_gpu()->gpu_tot_sim_cycle);
-    }
+    unsigned long long cycle =
+        m_core->get_gpu()->gpu_sim_cycle + m_core->get_gpu()->gpu_tot_sim_cycle;
+    if (m_L1D_TLB != NULL) m_L1D_TLB->cycle(cycle);
+    if (m_L1D_TLB_2MB != NULL) m_L1D_TLB_2MB->cycle(cycle);
 
     if (m_config->m_L1D_config.l1_latency > 0) L1_latency_queue_cycle();
   }

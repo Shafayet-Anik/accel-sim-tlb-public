@@ -355,6 +355,9 @@ class page_walk_tracker {
     m_parallel_walks_completed = 0;
     m_walker_utilization_cycles = 0;
     m_pwc_latency = 20;
+    m_total_walks_initiated = 0;
+    m_total_walks_completed = 0;
+    m_total_walk_levels_requested = 0;
   }
 
   // Initialize with page walk configuration
@@ -398,6 +401,15 @@ class page_walk_tracker {
   // Statistics wrapper
   unsigned long long get_queue_full_stalls() const;
   unsigned long long get_total_walk_service_time() const { return m_total_walk_service_time; }
+  unsigned long long get_total_walks_initiated() const {
+    return m_total_walks_initiated;
+  }
+  unsigned long long get_total_walks_completed() const {
+    return m_total_walks_completed;
+  }
+  unsigned long long get_total_walk_levels_requested() const {
+    return m_total_walk_levels_requested;
+  }
 
   // Statistics for queueing analysis
   unsigned long long m_total_queue_latency;
@@ -499,6 +511,9 @@ class page_walk_tracker {
   unsigned long long m_parallel_walks_completed;
   unsigned long long m_walker_utilization_cycles;  // Sum of cycles with active walkers
   unsigned long long m_total_walk_service_time; // Time from start of service to completion
+  unsigned long long m_total_walks_initiated;   // Walks that successfully entered the walker pipeline
+  unsigned long long m_total_walks_completed;   // Walks that fully completed all levels
+  unsigned long long m_total_walk_levels_requested;  // Sum of configured levels across initiated walks
 
   // Page Walk Cache
   bool m_pwc_enabled;

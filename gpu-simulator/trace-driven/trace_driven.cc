@@ -688,7 +688,8 @@ void trace_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
     
     // LatPC Figure 3 Statistic: Count unique pages per warp instruction
     if (!inst.accessq_empty()) {
-        unsigned unique_pages = inst.count_unique_pages(4096);
+        unsigned page_size_bytes = get_translation_page_size_bytes();
+        unsigned unique_pages = inst.count_unique_pages(page_size_bytes);
         inc_tlb_translations(unique_pages);
     }
   }
