@@ -1551,6 +1551,15 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   std::string kernel_info_str = executed_kernel_info_string();
   fprintf(statfout, "%s", kernel_info_str.c_str());
 
+  if (m_shader_stats) {
+    std::string kernel_uid;
+    for (unsigned int k = 0; k < m_executed_kernel_uids.size(); k++) {
+      if (k > 0) kernel_uid += ",";
+      kernel_uid += std::to_string(m_executed_kernel_uids[k]);
+    }
+    m_shader_stats->set_current_kernel_info("", kernel_uid);
+  }
+
   printf("kernel_stream_id = %llu\n", streamID);
 
   printf("gpu_sim_cycle = %lld\n", gpu_sim_cycle);
@@ -1716,6 +1725,10 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
     m_L2_TLB_2MB->print_stats(stdout);
   }
 
+  if (m_shader_stats) {
+    m_shader_stats->print_translation_latency_breakdown(stdout);
+  }
+
   // Print L1 TLB MSHR statistics from first core as representative sample
   if (m_cluster[0] != NULL) {
     printf("\n--- L1 TLB Sample (from core 0) ---\n");
@@ -1805,6 +1818,10 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
   if (inst.space.get_type() == global_space ||
       inst.space.get_type() == local_space ||
       inst.space.get_type() == param_space_local) {
+    
+    static unsigned long long warp_mem_inst_seq = 0;
+    warp_mem_inst_seq++;
+
     unsigned page_size_bytes = 4096;
     if (!m_config->m_L1D_TLB_config.disabled()) {
       page_size_bytes = m_config->m_L1D_TLB_config.get_page_size_bytes();
@@ -1812,6 +1829,17 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
       page_size_bytes = m_config->m_L1D_TLB_2MB_config.get_page_size_bytes();
     }
     unsigned num_pages = inst.count_unique_pages(page_size_bytes);
+
+    if (warp_mem_inst_seq >= 30000 && warp_mem_inst_seq <= 31000) {
+      fprintf(stderr,
+              "WMI %llu warp=%u dyn=%u pages=%u active=%u size=%u space=%u op=%u\n",
+              warp_mem_inst_seq, inst.warp_id(), inst.dynamic_warp_id(),
+              num_pages, inst.active_count(), inst.data_size,
+              (unsigned)inst.space.get_type(), (unsigned)inst.op);
+      inst.print_insn(stderr);
+      fprintf(stderr, "\n");
+    }
+
     if (num_pages > 0) {
       unsigned bucket = 0;
       if (num_pages == 1) {

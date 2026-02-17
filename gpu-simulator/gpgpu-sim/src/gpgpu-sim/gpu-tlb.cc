@@ -1120,16 +1120,22 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_access_count = 0;
   m_hit_count = 0;
   m_miss_count = 0;
+  m_forwarded_access_count = 0;
+  m_forwarded_hit_count = 0;
+  m_forwarded_miss_count = 0;
   m_stall_count = 0;
   m_l2_hit_count = 0;
   m_mshr_hits = 0;
   m_mshr_merge_fail = 0;
   m_mshr_alloc_fail = 0;
   m_port_stalls = 0;
+  m_mshr_fail_stalls = 0;
   m_total_tlb_reservation_cycles = 0;
   m_last_total_walk_service_cycles = 0;
   m_last_total_queue_latency_cycles = 0;
   m_last_total_tlb_reservation_cycles = 0;
+  m_last_total_port_stalls = 0;
+  m_last_total_mshr_fail_stalls = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
 
@@ -1201,9 +1207,23 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
   new_addr_type vpn = get_vpn(vaddr);
+  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+  const bool is_shared_l2 =
+      m_name.find("L2_TLB_") != std::string::npos &&
+      m_name.find("SHARED") != std::string::npos;
+  bool count_forwarded_l2_request = false;
+  bool count_unique_l1_access = true;
 
   if (m_stats && m_name.find("L1D_TLB_4KB_") == 0) {
     m_stats->record_unique_tlb_vpn_4kb(vpn);
+  }
+
+  if (is_shared_l2 && mf != NULL && !mf->is_l2_tlb_accounted()) {
+    // Count one forwarded miss-request from L1 exactly once per mem_fetch.
+    // Do this before port checks so port-busy retries are still represented.
+    mf->mark_l2_tlb_accounted();
+    count_forwarded_l2_request = true;
+    m_forwarded_access_count++;
   }
 
   // Step 0: Check port availability (before any TLB access)
@@ -1226,8 +1246,25 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // We will calculate latency when it returns a non-fail status
   }
 
-  // Update access count
-  m_access_count++;
+  // Update access count:
+  // L1 TLB counts one unique request per mem_fetch (no retry inflation).
+  // Other TLBs keep legacy attempt-based counting unless separately overridden.
+  if (is_l1_tlb) {
+    if (mf != NULL) {
+      if (!mf->is_l1_tlb_accounted()) {
+        mf->mark_l1_tlb_accounted();
+        count_unique_l1_access = true;
+        m_access_count++;
+      } else {
+        count_unique_l1_access = false;
+      }
+    } else {
+      count_unique_l1_access = true;
+      m_access_count++;
+    }
+  } else {
+    m_access_count++;
+  }
 
   // Check if VPN is in TLB
   int entry_idx = find_entry(vpn);
@@ -1236,7 +1273,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // TLB HIT
     m_entries[entry_idx].m_last_access_time = cycle;
     m_hit_count++;
-    update_stats(true, false, false);
+    if (count_forwarded_l2_request) {
+      m_forwarded_hit_count++;
+    }
+    update_stats(true, false, false, count_unique_l1_access);
     
     // Accumulate reservation latency
     if (mf->get_tlb_request_cycle() > 0) {
@@ -1249,6 +1289,11 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
 
   // TLB MISS - check L2 TLB if available
   if (m_l2_tlb != NULL) {
+    // This request missed in L1. Count the L1 miss once per unique request.
+    if (is_l1_tlb && count_unique_l1_access) {
+      m_miss_count++;
+    }
+
     // Check L2 TLB
     enum tlb_request_status l2_status = m_l2_tlb->probe(vaddr);
     m_l2_tlb->record_probe(l2_status == TLB_HIT);
@@ -1262,9 +1307,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // Update L2 TLB access time
       m_l2_tlb->access(vaddr, mf, cycle);
 
-      // Return hit since we got the translation
-      m_hit_count++;
-      update_stats(true, false, false);
+      // Return hit to the caller since translation is available from L2,
+      // but for L1 statistics this remains a miss event.
+      update_stats(false, true, false, count_unique_l1_access);
       
       // Accumulate reservation latency
       if (mf->get_tlb_request_cycle() > 0) {
@@ -1279,7 +1324,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       
       // ALWAYS return after delegating to L2 - L1 never does page walks when L2 exists
       m_stall_count++;
-      update_stats(false, false, true);
+      update_stats(false, true, true, count_unique_l1_access);
       return l2_miss_status;
     }
   }
@@ -1295,7 +1340,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_mshrs->add(vpn, mf);
       m_mshr_hits++;
       m_stall_count++;
-      update_stats(false, false, true);
+      update_stats(false, false, true, count_unique_l1_access);
       
       // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
       if (mf->get_tlb_request_cycle() > 0) {
@@ -1319,22 +1364,32 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           if (!success) {
             // Queue full, return stall status
             m_stall_count++;
-            update_stats(false, false, true);
+            update_stats(false, false, true, count_unique_l1_access);
             return TLB_PAGE_WALK_QUEUE_FULL;
+          }
+          if (is_shared_l2) {
+            // Shared-L2 true misses are misses that actually start a page walk.
+            m_forwarded_miss_count++;
           }
         } else {
           // Sequential multi-level walk
           m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
                                                         m_page_walk_config,
                                                         m_config.get_page_size_type());
+          if (is_shared_l2) {
+            m_forwarded_miss_count++;
+          }
         }
       } else {
         // Legacy single-level walk
         m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
                                            m_config.get_miss_penalty());
+        if (is_shared_l2) {
+          m_forwarded_miss_count++;
+        }
       }
 
-      update_stats(false, true, false);
+      update_stats(false, true, false, count_unique_l1_access);
       
       // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
       if (mf->get_tlb_request_cycle() > 0) {
@@ -1348,8 +1403,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         m_mshr_merge_fail++;
       else
         m_mshr_alloc_fail++;
+      m_mshr_fail_stalls++;
       m_stall_count++;
-      update_stats(false, false, true);
+      update_stats(false, false, true, count_unique_l1_access);
       return TLB_RESERVATION_FAIL;
     }
   } else {
@@ -1358,7 +1414,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // Add this request to the pending walk
       m_page_walk_tracker.add_pending_request(vpn, mf);
       m_stall_count++;
-      update_stats(false, false, true);
+      update_stats(false, false, true, count_unique_l1_access);
       
       // Accumulate reservation latency
       if (mf->get_tlb_request_cycle() > 0) {
@@ -1380,7 +1436,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         if (!success) {
           // Queue full, return stall status
           m_stall_count++;
-          update_stats(false, false, true);
+          update_stats(false, false, true, count_unique_l1_access);
           return TLB_PAGE_WALK_QUEUE_FULL;
         }
       } else {
@@ -1395,7 +1451,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                          m_config.get_miss_penalty());
     }
 
-    update_stats(false, true, false);
+    update_stats(false, true, false, count_unique_l1_access);
     
     // Accumulate reservation latency
     if (mf->get_tlb_request_cycle() > 0) {
@@ -1474,8 +1530,15 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
   // Process page walks
   std::list<new_addr_type> completed_vpns =
       m_page_walk_tracker.cycle(current_cycle);
-  // Track global L1D 4KB translation-latency candidates only.
-  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0 &&
+  // Track global translation-latency candidates from L2 if present; otherwise L1.
+  bool track_translation_latency = false;
+  if (m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+    track_translation_latency = true;
+  } else if (m_name.find("L1D_TLB_4KB_") == 0 && m_l2_tlb == NULL) {
+    track_translation_latency = true;
+  }
+
+  if (m_stats && track_translation_latency &&
       m_stats->m_num_tlb_page_walk_service_cycles &&
       m_stats->m_num_tlb_page_walk_queue_cycles &&
       m_stats->m_num_tlb_reservation_cycles) {
@@ -1495,13 +1558,65 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
           (total_queue_latency_cycles - m_last_total_queue_latency_cycles);
     }
     if (total_tlb_reservation_cycles >= m_last_total_tlb_reservation_cycles) {
-      m_stats->m_num_tlb_reservation_cycles[m_core_id] +=
-          (total_tlb_reservation_cycles - m_last_total_tlb_reservation_cycles);
+      unsigned long long delta =
+          total_tlb_reservation_cycles - m_last_total_tlb_reservation_cycles;
+      m_stats->m_num_tlb_reservation_cycles[m_core_id] += delta;
+      if (m_stats->m_num_l2_tlb_reservation_cycles &&
+          m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+        m_stats->m_num_l2_tlb_reservation_cycles[m_core_id] += delta;
+      } else if (m_stats->m_num_l1_tlb_reservation_cycles &&
+                 m_name.find("L1D_TLB_4KB_") == 0) {
+        m_stats->m_num_l1_tlb_reservation_cycles[m_core_id] += delta;
+      }
     }
 
     m_last_total_walk_service_cycles = total_walk_service_cycles;
     m_last_total_queue_latency_cycles = total_queue_latency_cycles;
     m_last_total_tlb_reservation_cycles = total_tlb_reservation_cycles;
+  }
+
+  // Track L1 reservation cycles separately when L2 is present (L1 stats not
+  // included in global translation latency tracking in that case).
+  if (m_stats && m_l2_tlb != NULL && m_name.find("L1D_TLB_4KB_") == 0 &&
+      m_stats->m_num_l1_tlb_reservation_cycles) {
+    unsigned long long total_tlb_reservation_cycles =
+        m_total_tlb_reservation_cycles;
+    if (total_tlb_reservation_cycles >= m_last_total_tlb_reservation_cycles) {
+      m_stats->m_num_l1_tlb_reservation_cycles[m_core_id] +=
+          (total_tlb_reservation_cycles - m_last_total_tlb_reservation_cycles);
+    }
+    m_last_total_tlb_reservation_cycles = total_tlb_reservation_cycles;
+  }
+
+  // Track L2 port-busy cycles separately (shared L2 only)
+  if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos &&
+      m_stats->m_num_l2_tlb_port_busy_cycles) {
+    unsigned long long total_port_stalls = m_port_stalls;
+    if (total_port_stalls >= m_last_total_port_stalls) {
+      m_stats->m_num_l2_tlb_port_busy_cycles[m_core_id] +=
+          (total_port_stalls - m_last_total_port_stalls);
+    }
+    m_last_total_port_stalls = total_port_stalls;
+  }
+
+  if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos &&
+      m_stats->m_num_l2_tlb_mshr_fail_cycles) {
+    unsigned long long total_mshr_fail_stalls = m_mshr_fail_stalls;
+    if (total_mshr_fail_stalls >= m_last_total_mshr_fail_stalls) {
+      m_stats->m_num_l2_tlb_mshr_fail_cycles[m_core_id] +=
+          (total_mshr_fail_stalls - m_last_total_mshr_fail_stalls);
+    }
+    m_last_total_mshr_fail_stalls = total_mshr_fail_stalls;
+  }
+
+  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0 &&
+      m_stats->m_num_l1_tlb_mshr_fail_cycles) {
+    unsigned long long total_mshr_fail_stalls = m_mshr_fail_stalls;
+    if (total_mshr_fail_stalls >= m_last_total_mshr_fail_stalls) {
+      m_stats->m_num_l1_tlb_mshr_fail_cycles[m_core_id] +=
+          (total_mshr_fail_stalls - m_last_total_mshr_fail_stalls);
+    }
+    m_last_total_mshr_fail_stalls = total_mshr_fail_stalls;
   }
 
   // Fill TLB for completed page walks
@@ -1540,31 +1655,53 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
 void tlb_tag_array::print(FILE *fp) const {
   // Shared TLBs are global structures, so avoid showing a misleading core id.
   if (m_name.find("SHARED") != std::string::npos) {
-    fprintf(fp, "\n============= %s Statistics =============\n",
-            m_name.c_str());
+    const std::string kernel_uid =
+        (m_stats ? m_stats->get_current_kernel_uid() : "");
+    if (!kernel_uid.empty()) {
+      fprintf(fp,
+              "\n============= %s Statistics for kernel-%s =============\n",
+              m_name.c_str(), kernel_uid.c_str());
+    } else {
+      fprintf(fp, "\n============= %s Statistics =============\n",
+              m_name.c_str());
+    }
   } else {
     fprintf(fp, "\n============= %s Statistics (Core %u) =============\n",
             m_name.c_str(), m_core_id);
   }
-  fprintf(fp, "Total Accesses:  %llu\n", m_access_count);
-  fprintf(fp, "Total Hits:      %llu\n", m_hit_count);
-  fprintf(fp, "Total Misses:    %llu\n", m_miss_count);
+  const bool use_forwarded_l2_counters =
+      m_name.find("L2_TLB_") != std::string::npos &&
+      m_name.find("SHARED") != std::string::npos;
+  const unsigned long long accesses_to_print =
+      use_forwarded_l2_counters ? m_forwarded_access_count : m_access_count;
+  const unsigned long long hits_to_print =
+      use_forwarded_l2_counters
+          ? (m_forwarded_access_count >= m_forwarded_miss_count
+                 ? (m_forwarded_access_count - m_forwarded_miss_count)
+                 : 0)
+          : m_hit_count;
+  const unsigned long long misses_to_print =
+      use_forwarded_l2_counters ? m_forwarded_miss_count : m_miss_count;
+
+  fprintf(fp, "Total Accesses:  %llu\n", accesses_to_print);
+  fprintf(fp, "Total Hits:      %llu\n", hits_to_print);
+  fprintf(fp, "Total Misses:    %llu\n", misses_to_print);
   fprintf(fp, "Total Stalls:    %llu\n", m_stall_count);
 
   if (m_l2_tlb != NULL) {
     fprintf(fp, "L2 Hits:         %llu\n", m_l2_hit_count);
   }
 
-  if (m_access_count > 0) {
-    float hit_rate = (float)m_hit_count / (float)m_access_count;
-    float miss_rate = (float)m_miss_count / (float)m_access_count;
+  if (accesses_to_print > 0) {
+    float hit_rate = (float)hits_to_print / (float)accesses_to_print;
+    float miss_rate = (float)misses_to_print / (float)accesses_to_print;
     fprintf(fp, "Hit Rate:        %.4f (%.2f%%)\n", hit_rate,
             hit_rate * 100.0f);
     fprintf(fp, "Miss Rate:       %.4f (%.2f%%)\n", miss_rate,
             miss_rate * 100.0f);
 
-    if (m_l2_tlb != NULL && m_miss_count > 0) {
-      float l2_hit_rate = (float)m_l2_hit_count / (float)m_miss_count;
+    if (m_l2_tlb != NULL && misses_to_print > 0) {
+      float l2_hit_rate = (float)m_l2_hit_count / (float)misses_to_print;
       fprintf(fp, "L2 Hit Rate:     %.4f (%.2f%%) [of L1 misses]\n",
               l2_hit_rate, l2_hit_rate * 100.0f);
     }
@@ -1573,14 +1710,14 @@ void tlb_tag_array::print(FILE *fp) const {
       unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
       if (total_thread_insts > 0) {
         double mpki =
-            (double)m_miss_count / (double)total_thread_insts * 1000.0;
+            (double)misses_to_print / (double)total_thread_insts * 1000.0;
         fprintf(fp, "MPKI:            %.4f\n", mpki);
         fprintf(fp, "MPKI_Denom_Thread_Insts: %llu\n", total_thread_insts);
       }
       unsigned long long total_gpu_insn = m_stats->get_gpu_tot_sim_insn();
       if (total_gpu_insn > 0) {
         double mpki_gpu =
-            (double)m_miss_count / (double)total_gpu_insn * 1000.0;
+            (double)misses_to_print / (double)total_gpu_insn * 1000.0;
         fprintf(fp, "MPKI_GpuTotSimInsn: %.4f\n", mpki_gpu);
         fprintf(fp, "MPKI_Denom_GpuTotSimInsn: %llu\n", total_gpu_insn);
       }
@@ -1612,8 +1749,8 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "Port Latency:    %u cycle(s)\n", m_config.get_port_latency());
     fprintf(fp, "Port Stalls:     %llu\n", m_port_stalls);
 
-    if (m_access_count > 0) {
-      float port_stall_rate = (float)m_port_stalls / (float)m_access_count;
+    if (accesses_to_print > 0) {
+      float port_stall_rate = (float)m_port_stalls / (float)accesses_to_print;
       fprintf(fp, "Port Stall Rate: %.4f (%.2f%%)\n", port_stall_rate,
               port_stall_rate * 100.0f);
     }
@@ -1903,17 +2040,19 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
   m_entries[entry_idx].m_last_access_time = cycle;
 }
 
-void tlb_tag_array::update_stats(bool hit, bool miss, bool stall) {
+void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,
+                                 bool count_access) {
+  (void)stall;
   // Update per-shader statistics if stats object exists
-  if (m_stats) {
-    if (m_stats->m_num_tlb_accesses) {
+  if (m_stats && m_name.find("L1D_TLB_") == 0) {
+    if (count_access && m_stats->m_num_tlb_accesses) {
       m_stats->m_num_tlb_accesses[m_core_id]++;
     }
-    if (hit && m_stats->m_num_tlb_hits) {
+    if (count_access && hit && m_stats->m_num_tlb_hits) {
       m_stats->m_num_tlb_hits[m_core_id]++;
     }
     // Count only true miss events (not retries on pending/reservation fail).
-    if (miss && m_stats->m_num_tlb_misses) {
+    if (count_access && miss && m_stats->m_num_tlb_misses) {
       m_stats->m_num_tlb_misses[m_core_id]++;
     }
   }

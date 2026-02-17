@@ -689,7 +689,7 @@ class tlb_tag_array {
                       unsigned long long cycle);
 
   // Update statistics
-  void update_stats(bool hit, bool miss, bool stall);
+  void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
 
   // Simulate address translation (identity mapping for now)
   new_addr_type simulate_translation(new_addr_type vpn) const {
@@ -728,6 +728,10 @@ class tlb_tag_array {
   unsigned long long m_access_count;
   unsigned long long m_hit_count;
   unsigned long long m_miss_count;
+  // Shared-L2 semantic counters: count one forwarded request from L1 once per mem_fetch.
+  unsigned long long m_forwarded_access_count;
+  unsigned long long m_forwarded_hit_count;
+  unsigned long long m_forwarded_miss_count;
   unsigned long long m_stall_count;
   unsigned long long m_l2_hit_count;  // Hits in L2 after L1 miss
   // MSHR statistics
@@ -736,10 +740,13 @@ class tlb_tag_array {
   unsigned long long m_mshr_alloc_fail;
   // Port contention statistics
   unsigned long long m_port_stalls;
+  unsigned long long m_mshr_fail_stalls;
   unsigned long long m_total_tlb_reservation_cycles; // Accumulated latency for reservation (queueing + conflicts)
   unsigned long long m_last_total_walk_service_cycles;
   unsigned long long m_last_total_queue_latency_cycles;
   unsigned long long m_last_total_tlb_reservation_cycles;
+  unsigned long long m_last_total_port_stalls;
+  unsigned long long m_last_total_mshr_fail_stalls;
 
   // Current cycle
   unsigned long long m_current_cycle;
