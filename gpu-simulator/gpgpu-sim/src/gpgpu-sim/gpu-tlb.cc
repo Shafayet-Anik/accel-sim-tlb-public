@@ -475,6 +475,9 @@ void page_walk_tracker::init(const page_walk_config &config) {
   m_parallel_walks_initiated = 0;
   m_parallel_walks_completed = 0;
   m_walker_utilization_cycles = 0;
+  m_total_walks_initiated = 0;
+  m_total_walks_completed = 0;
+  m_total_walk_levels_requested = 0;
 
   // Initialize new stats
   m_total_queue_latency = 0;
@@ -509,6 +512,8 @@ void page_walk_tracker::initiate_walk(new_addr_type vpn, mem_fetch *mf,
   pw.is_multilevel = false;  // Single-level walk
 
   m_pending_walks[vpn] = pw;
+  m_total_walks_initiated++;
+  m_total_walk_levels_requested += 1;
 }
 
 void page_walk_tracker::add_pending_request(new_addr_type vpn, mem_fetch *mf) {
@@ -568,6 +573,8 @@ void page_walk_tracker::initiate_multilevel_walk(
   }
 
   m_pending_walks[vpn] = pw;
+  m_total_walks_initiated++;
+  m_total_walk_levels_requested += pw.total_levels;
 }
 
 // Initiate a parallel page walk by enqueuing request
@@ -606,6 +613,8 @@ bool page_walk_tracker::initiate_parallel_walk(
   // Enqueue the request
   m_walk_queue->enqueue(req);
   m_parallel_walks_initiated++;
+  m_total_walks_initiated++;
+  m_total_walk_levels_requested += req.total_levels;
 
   return true;
 }
@@ -922,6 +931,7 @@ std::list<new_addr_type> page_walk_tracker::cycle(
           // Mark walker as idle
           walker.active = false;
           m_parallel_walks_completed++;
+          m_total_walks_completed++;
           
           m_total_walk_service_time += (current_cycle - walker.start_cycle);
         }
@@ -984,6 +994,7 @@ std::list<new_addr_type> page_walk_tracker::cycle(
         } else {
           // All levels completed - page walk done
           completed_vpns.push_back(pw.vpn);
+          m_total_walks_completed++;
 
           // Fill PWC for final level
           if (m_pwc_enabled && pw.current_level < 4) {
@@ -1000,6 +1011,7 @@ std::list<new_addr_type> page_walk_tracker::cycle(
       if (pw.completion_cycle <= current_cycle) {
         // Page walk completed
         completed_vpns.push_back(pw.vpn);
+        m_total_walks_completed++;
         it = m_pending_walks.erase(it);
       } else {
         ++it;
@@ -1638,10 +1650,32 @@ void tlb_tag_array::print(FILE *fp) const {
             m_page_walk_config.get_total_latency());
 
     fprintf(fp, "\nPage Table Level Accesses:\n");
+    unsigned long long total_level_accesses = 0;
     for (unsigned i = 0; i < m_page_walk_config.get_num_levels(); i++) {
       const char *level_names[] = {"PML4", "PDPT", "PD", "PT"};
-      fprintf(fp, "  Level %u (%s): %llu\n", i, level_names[i],
-              m_page_walk_tracker.get_level_accesses(i));
+      unsigned long long level_accesses = m_page_walk_tracker.get_level_accesses(i);
+      total_level_accesses += level_accesses;
+      fprintf(fp, "  Level %u (%s): %llu\n", i, level_names[i], level_accesses);
+    }
+
+    unsigned long long total_walks_initiated =
+        m_page_walk_tracker.get_total_walks_initiated();
+    unsigned long long total_walks_completed =
+        m_page_walk_tracker.get_total_walks_completed();
+    unsigned long long total_walk_levels_requested =
+        m_page_walk_tracker.get_total_walk_levels_requested();
+    fprintf(fp, "\nPage Walk Totals:\n");
+    fprintf(fp, "  Walks Initiated: %llu\n", total_walks_initiated);
+    fprintf(fp, "  Walks Completed: %llu\n", total_walks_completed);
+    if (total_walks_initiated > 0) {
+      double avg_levels_per_tlb_miss =
+          (double)total_walk_levels_requested / (double)total_walks_initiated;
+      double avg_accessed_levels_per_tlb_miss =
+          (double)total_level_accesses / (double)total_walks_initiated;
+      fprintf(fp, "  Avg PT Levels per TLB Miss: %.4f\n",
+              avg_levels_per_tlb_miss);
+      fprintf(fp, "  Avg PT Memory Access Levels per TLB Miss: %.4f\n",
+              avg_accessed_levels_per_tlb_miss);
     }
 
     if (m_page_walk_config.is_pwc_enabled()) {

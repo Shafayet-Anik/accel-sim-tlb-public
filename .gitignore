@@ -19,3 +19,12 @@ TLB_IMPLEMENTATION_PLAN.md
 log_files/
 *.log
 traces
+
+# Simulation results and artifacts
+results/
+checkpoint_files/
+gpgpu_inst_stats.txt
+_app_cuda_version_*
+*.ptx
+*.sass
+*.cubin

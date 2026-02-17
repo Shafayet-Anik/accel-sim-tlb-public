@@ -1805,12 +1805,7 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
   if (inst.space.get_type() == global_space ||
       inst.space.get_type() == local_space ||
       inst.space.get_type() == param_space_local) {
-    unsigned page_size_bytes = 4096;
-    if (!m_config->m_L1D_TLB_config.disabled()) {
-      page_size_bytes = m_config->m_L1D_TLB_config.get_page_size_bytes();
-    } else if (!m_config->m_L1D_TLB_2MB_config.disabled()) {
-      page_size_bytes = m_config->m_L1D_TLB_2MB_config.get_page_size_bytes();
-    }
+    unsigned page_size_bytes = get_translation_page_size_bytes();
     unsigned num_pages = inst.count_unique_pages(page_size_bytes);
     if (num_pages > 0) {
       unsigned bucket = 0;
@@ -1830,6 +1825,23 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
       m_stats->gpgpu_n_warp_mem_inst_trans_hist[bucket]++;
     }
   }
+}
+
+unsigned shader_core_ctx::get_translation_page_size_bytes() const {
+  if (m_ldst_unit) {
+    unsigned active_page_size_bytes = m_ldst_unit->get_active_tlb_page_size_bytes();
+    if (active_page_size_bytes > 0) {
+      return active_page_size_bytes;
+    }
+  }
+
+  if (!m_config->m_L1D_TLB_config.disabled()) {
+    return m_config->m_L1D_TLB_config.get_page_size_bytes();
+  }
+  if (!m_config->m_L1D_TLB_2MB_config.disabled()) {
+    return m_config->m_L1D_TLB_2MB_config.get_page_size_bytes();
+  }
+  return 4096;
 }
 bool shader_core_ctx::can_issue_1block(kernel_info_t &kernel) {
   // Jin: concurrent kernels on one SM
