@@ -1802,6 +1802,11 @@ struct shader_core_stats_pod {
   unsigned long long *m_num_tlb_page_walk_service_cycles;
   unsigned long long *m_num_tlb_page_walk_queue_cycles;
   unsigned long long *m_num_tlb_reservation_cycles;
+  unsigned long long *m_num_l1_tlb_reservation_cycles;
+  unsigned long long *m_num_l2_tlb_reservation_cycles;
+  unsigned long long *m_num_l2_tlb_port_busy_cycles;
+  unsigned long long *m_num_l2_tlb_mshr_fail_cycles;
+  unsigned long long *m_num_l1_tlb_mshr_fail_cycles;
   unsigned long long gpgpu_n_warp_mem_inst_trans_hist[6];
   unsigned *m_num_sfu_committed;
   unsigned *m_num_tensor_core_committed;
@@ -1945,6 +1950,16 @@ class shader_core_stats : public shader_core_stats_pod {
         config->num_shader(), sizeof(unsigned long long));
     m_num_tlb_reservation_cycles = (unsigned long long *)calloc(
         config->num_shader(), sizeof(unsigned long long));
+    m_num_l1_tlb_reservation_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_l2_tlb_reservation_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_l2_tlb_port_busy_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_l2_tlb_mshr_fail_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
+    m_num_l1_tlb_mshr_fail_cycles = (unsigned long long *)calloc(
+        config->num_shader(), sizeof(unsigned long long));
     m_active_sp_lanes =
         (unsigned *)calloc(config->num_shader(), sizeof(unsigned));
     m_active_sfu_lanes =
@@ -2036,6 +2051,11 @@ class shader_core_stats : public shader_core_stats_pod {
     free(m_num_tlb_page_walk_service_cycles);
     free(m_num_tlb_page_walk_queue_cycles);
     free(m_num_tlb_reservation_cycles);
+    free(m_num_l1_tlb_reservation_cycles);
+    free(m_num_l2_tlb_reservation_cycles);
+    free(m_num_l2_tlb_port_busy_cycles);
+    free(m_num_l2_tlb_mshr_fail_cycles);
+    free(m_num_l1_tlb_mshr_fail_cycles);
     free(m_num_sfu_committed);
     free(m_num_tensor_core_committed);
     free(m_num_mem_committed);
@@ -2064,6 +2084,11 @@ class shader_core_stats : public shader_core_stats_pod {
   void visualizer_print(gzFile visualizer_file);
 
   void print(FILE *fout) const;
+  void print_translation_latency_breakdown(FILE *fout) const;
+  void set_current_kernel_info(const std::string &kernel_name,
+                               const std::string &kernel_uid);
+  const std::string &get_current_kernel_name() const;
+  const std::string &get_current_kernel_uid() const;
 
   const std::vector<std::vector<unsigned>> &get_dynamic_warp_issue() const {
     return m_shader_dynamic_warp_issue_distro;
@@ -2108,6 +2133,10 @@ class shader_core_stats : public shader_core_stats_pod {
   unsigned long long get_gpu_tot_sim_insn() const {
     return m_gpu_tot_sim_insn;
   }
+
+ private:
+  std::string m_current_kernel_name;
+  std::string m_current_kernel_uid;
 
  private:
   const shader_core_config *m_config;

@@ -110,6 +110,10 @@ class mem_fetch {
 
   void set_tlb_request_cycle(unsigned long long cycle) { m_tlb_request_cycle = cycle; }
   unsigned long long get_tlb_request_cycle() const { return m_tlb_request_cycle; }
+  bool is_l1_tlb_accounted() const { return m_l1_tlb_accounted; }
+  void mark_l1_tlb_accounted() { m_l1_tlb_accounted = true; }
+  bool is_l2_tlb_accounted() const { return m_l2_tlb_accounted; }
+  void mark_l2_tlb_accounted() { m_l2_tlb_accounted = true; }
 
   enum mem_access_type get_access_type() const { return m_access.get_type(); }
   const active_mask_t &get_access_warp_mask() const {
@@ -170,6 +174,8 @@ class mem_fetch {
 
   unsigned long long m_streamID;
   unsigned long long m_tlb_request_cycle; // Cycle when first TLB request was made
+  bool m_l1_tlb_accounted;  // True once this request is accounted in L1 TLB access stats
+  bool m_l2_tlb_accounted;  // True once this request is accounted in shared L2 TLB stats
 
   static unsigned sm_next_mf_request_uid;
 

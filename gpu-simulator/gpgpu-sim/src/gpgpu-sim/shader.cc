@@ -745,11 +745,6 @@ void shader_core_stats::print(FILE *fout) const {
     fprintf(fout, "WS%d:%d\t", i, dual_issue_nums[i]);
   fprintf(fout, "\n");
 
-  bool has_global_translation_latency_breakdown = false;
-  unsigned long long total_page_walk_service_cycles = 0;
-  unsigned long long total_page_walk_queue_cycles = 0;
-  unsigned long long total_tlb_reservation_cycles = 0;
-
   // TLB Statistics
   if (m_num_tlb_accesses) {
     unsigned total_accesses = 0;
@@ -775,23 +770,26 @@ void shader_core_stats::print(FILE *fout) const {
       if (m_num_tlb_stall_pwq_full)
         total_stall_pwq_full += m_num_tlb_stall_pwq_full[i];
       if (m_num_tlb_stall_other) total_stall_other += m_num_tlb_stall_other[i];
-      if (m_num_tlb_page_walk_service_cycles)
-        total_page_walk_service_cycles += m_num_tlb_page_walk_service_cycles[i];
-      if (m_num_tlb_page_walk_queue_cycles)
-        total_page_walk_queue_cycles += m_num_tlb_page_walk_queue_cycles[i];
-      if (m_num_tlb_reservation_cycles)
-        total_tlb_reservation_cycles += m_num_tlb_reservation_cycles[i];
     }
 
     if (total_accesses > 0) {
-      fprintf(fout, "\n============= L1 Data TLB Statistics =============\n");
+      if (!m_current_kernel_uid.empty()) {
+        fprintf(fout,
+                "\n============= L1 Data TLB Statistics for kernel-%s "
+                "=============\n",
+                m_current_kernel_uid.c_str());
+      } else {
+        fprintf(fout, "\n============= L1 Data TLB Statistics =============\n");
+      }
       fprintf(fout, "gpgpu_n_tlb_accesses = %u\n", total_accesses);
       fprintf(fout, "gpgpu_n_tlb_hits = %u\n", total_hits);
       fprintf(fout, "gpgpu_n_tlb_misses = %u\n", total_misses);
-      fprintf(fout, "gpgpu_n_tlb_hit_rate = %.4f\n",
-              (float)total_hits / (float)total_accesses);
-      fprintf(fout, "gpgpu_n_tlb_miss_rate = %.4f\n",
-              (float)total_misses / (float)total_accesses);
+      float tlb_hit_rate = (float)total_hits / (float)total_accesses;
+      float tlb_miss_rate = (float)total_misses / (float)total_accesses;
+      fprintf(fout, "gpgpu_n_tlb_hit_rate = %.4f (%.2f%%)\n", tlb_hit_rate,
+              tlb_hit_rate * 100.0f);
+      fprintf(fout, "gpgpu_n_tlb_miss_rate = %.4f (%.2f%%)\n", tlb_miss_rate,
+              tlb_miss_rate * 100.0f);
       fprintf(fout, "gpgpu_n_tlb_stall_cycles = %u\n", total_stalls);
       fprintf(fout, "gpgpu_n_tlb_stall_ptw = %u\n", total_stall_ptw);
       fprintf(fout, "gpgpu_n_tlb_stall_mshr_fail = %u\n",
@@ -800,7 +798,6 @@ void shader_core_stats::print(FILE *fout) const {
               total_stall_port_busy);
       fprintf(fout, "gpgpu_n_tlb_stall_pwq_full = %u\n", total_stall_pwq_full);
       fprintf(fout, "gpgpu_n_tlb_stall_other = %u\n", total_stall_other);
-      has_global_translation_latency_breakdown = true;
       if (total_stalls > 0) {
         fprintf(fout, "gpgpu_n_tlb_stall_ptw_pct = %.4f\n",
                 (float)total_stall_ptw / (float)total_stalls * 100);
@@ -811,36 +808,6 @@ void shader_core_stats::print(FILE *fout) const {
       }
       fprintf(fout, "==================================================\n");
     }
-  }
-
-  if (has_global_translation_latency_breakdown) {
-    fprintf(fout,
-            "\n============= Address Translation Latency Breakdown "
-            "=============\n");
-    fprintf(fout, "gpgpu_n_total_page_walk_service_cycles = %llu\n",
-            total_page_walk_service_cycles);
-    fprintf(fout, "gpgpu_n_total_page_walk_queue_cycles = %llu\n",
-            total_page_walk_queue_cycles);
-    fprintf(fout, "gpgpu_n_total_tlb_reservation_cycles = %llu\n",
-            total_tlb_reservation_cycles);
-
-    unsigned long long total_translation_candidates =
-        total_page_walk_service_cycles + total_page_walk_queue_cycles +
-        total_tlb_reservation_cycles;
-    if (total_translation_candidates > 0) {
-      fprintf(fout, "gpgpu_n_tlb_page_walk_service_pct = %.4f\n",
-              (double)total_page_walk_service_cycles /
-                  (double)total_translation_candidates * 100.0);
-      fprintf(fout, "gpgpu_n_tlb_page_walk_queue_pct = %.4f\n",
-              (double)total_page_walk_queue_cycles /
-                  (double)total_translation_candidates * 100.0);
-      fprintf(fout, "gpgpu_n_tlb_reservation_pct = %.4f\n",
-              (double)total_tlb_reservation_cycles /
-                  (double)total_translation_candidates * 100.0);
-    }
-    fprintf(
-        fout,
-        "=================================================================\n");
   }
 
   // Warp memory instruction address translation histogram
@@ -905,6 +872,110 @@ void shader_core_stats::print(FILE *fout) const {
 
   m_outgoing_traffic_stats->print(fout);
   m_incoming_traffic_stats->print(fout);
+}
+
+void shader_core_stats::print_translation_latency_breakdown(FILE *fout) const {
+  bool has_global_translation_latency_breakdown = false;
+  unsigned long long total_page_walk_service_cycles = 0;
+  unsigned long long total_page_walk_queue_cycles = 0;
+  unsigned long long total_tlb_reservation_cycles = 0;
+  unsigned long long total_l1_tlb_reservation_cycles = 0;
+  unsigned long long total_l2_tlb_reservation_cycles = 0;
+  unsigned long long total_l1_tlb_port_busy_cycles = 0;
+  unsigned long long total_l2_tlb_port_busy_cycles = 0;
+  unsigned long long total_l1_tlb_mshr_fail_cycles = 0;
+  unsigned long long total_l2_tlb_mshr_fail_cycles = 0;
+
+  if (m_num_tlb_accesses) {
+    unsigned total_accesses = 0;
+    for (unsigned i = 0; i < m_config->num_shader(); i++) {
+      total_accesses += m_num_tlb_accesses[i];
+      if (m_num_tlb_page_walk_service_cycles)
+        total_page_walk_service_cycles += m_num_tlb_page_walk_service_cycles[i];
+      if (m_num_tlb_page_walk_queue_cycles)
+        total_page_walk_queue_cycles += m_num_tlb_page_walk_queue_cycles[i];
+      if (m_num_tlb_reservation_cycles)
+        total_tlb_reservation_cycles += m_num_tlb_reservation_cycles[i];
+      if (m_num_l1_tlb_reservation_cycles)
+        total_l1_tlb_reservation_cycles += m_num_l1_tlb_reservation_cycles[i];
+      if (m_num_l2_tlb_reservation_cycles)
+        total_l2_tlb_reservation_cycles += m_num_l2_tlb_reservation_cycles[i];
+      if (m_num_tlb_stall_port_busy)
+        total_l1_tlb_port_busy_cycles += m_num_tlb_stall_port_busy[i];
+      if (m_num_l2_tlb_port_busy_cycles)
+        total_l2_tlb_port_busy_cycles += m_num_l2_tlb_port_busy_cycles[i];
+      if (m_num_l1_tlb_mshr_fail_cycles)
+        total_l1_tlb_mshr_fail_cycles += m_num_l1_tlb_mshr_fail_cycles[i];
+      if (m_num_l2_tlb_mshr_fail_cycles)
+        total_l2_tlb_mshr_fail_cycles += m_num_l2_tlb_mshr_fail_cycles[i];
+    }
+    if (total_accesses > 0) {
+      has_global_translation_latency_breakdown = true;
+    }
+  }
+
+  if (!has_global_translation_latency_breakdown) {
+    return;
+  }
+
+  fprintf(fout,
+          "\n============= Address Translation Latency Breakdown =============\n");
+  fprintf(fout, "gpgpu_n_total_page_walk_service_cycles = %llu\n",
+          total_page_walk_service_cycles);
+  fprintf(fout, "gpgpu_n_total_page_walk_queue_cycles = %llu\n",
+          total_page_walk_queue_cycles);
+  fprintf(fout, "gpgpu_n_total_tlb_reservation_cycles = %llu\n",
+          total_tlb_reservation_cycles);
+  fprintf(fout, "gpgpu_n_total_l1_tlb_reservation_cycles = %llu\n",
+          total_l1_tlb_reservation_cycles);
+  fprintf(fout, "gpgpu_n_total_l2_tlb_reservation_cycles = %llu\n",
+          total_l2_tlb_reservation_cycles);
+  fprintf(fout, "gpgpu_n_total_tlb_reservation_cycles_sum = %llu\n",
+          total_l1_tlb_reservation_cycles + total_l2_tlb_reservation_cycles);
+  fprintf(fout, "gpgpu_n_total_l1_tlb_mshr_fail_cycles = %llu\n",
+          total_l1_tlb_mshr_fail_cycles);
+  fprintf(fout, "gpgpu_n_total_l2_tlb_mshr_fail_cycles = %llu\n",
+          total_l2_tlb_mshr_fail_cycles);
+  fprintf(fout, "gpgpu_n_total_tlb_mshr_fail_cycles = %llu\n",
+          total_l1_tlb_mshr_fail_cycles + total_l2_tlb_mshr_fail_cycles);
+  fprintf(fout, "gpgpu_n_total_l1_tlb_port_busy_cycles = %llu\n",
+          total_l1_tlb_port_busy_cycles);
+  fprintf(fout, "gpgpu_n_total_l2_tlb_port_busy_cycles = %llu\n",
+          total_l2_tlb_port_busy_cycles);
+  fprintf(fout, "gpgpu_n_total_tlb_port_busy_cycles = %llu\n",
+          total_l1_tlb_port_busy_cycles + total_l2_tlb_port_busy_cycles);
+
+  unsigned long long total_tlb_reservation_cycles_sum =
+      total_l1_tlb_reservation_cycles + total_l2_tlb_reservation_cycles;
+  unsigned long long total_translation_candidates =
+      total_page_walk_service_cycles + total_page_walk_queue_cycles +
+      total_tlb_reservation_cycles_sum;
+  if (total_translation_candidates > 0) {
+    fprintf(fout, "gpgpu_n_tlb_page_walk_service_pct = %.4f\n",
+            (double)total_page_walk_service_cycles /
+                (double)total_translation_candidates * 100.0);
+    fprintf(fout, "gpgpu_n_tlb_page_walk_queue_pct = %.4f\n",
+            (double)total_page_walk_queue_cycles /
+                (double)total_translation_candidates * 100.0);
+    fprintf(fout, "gpgpu_n_tlb_reservation_pct = %.4f\n",
+            (double)total_tlb_reservation_cycles_sum /
+                (double)total_translation_candidates * 100.0);
+  }
+  fprintf(fout,"=================================================================\n");
+}
+
+void shader_core_stats::set_current_kernel_info(
+    const std::string &kernel_name, const std::string &kernel_uid) {
+  m_current_kernel_name = kernel_name;
+  m_current_kernel_uid = kernel_uid;
+}
+
+const std::string &shader_core_stats::get_current_kernel_name() const {
+  return m_current_kernel_name;
+}
+
+const std::string &shader_core_stats::get_current_kernel_uid() const {
+  return m_current_kernel_uid;
 }
 
 void shader_core_stats::event_warp_issued(unsigned s_id, unsigned warp_id,
