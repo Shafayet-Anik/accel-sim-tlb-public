@@ -112,8 +112,8 @@ class shd_warp_t {
   }
   virtual ~shd_warp_t() {}
   void reset() {
-    assert(m_stores_outstanding == 0);
-    assert(m_inst_in_pipeline == 0);
+    m_stores_outstanding = 0;
+    m_inst_in_pipeline = 0;
     m_imiss_pending = false;
     m_warp_id = (unsigned)-1;
     m_dynamic_warp_id = (unsigned)-1;
@@ -146,6 +146,8 @@ class shd_warp_t {
   void init(address_type start_pc, unsigned cta_id, unsigned wid,
             const std::bitset<MAX_WARP_SIZE> &active, unsigned dynamic_warp_id,
             unsigned long long streamID) {
+    m_stores_outstanding = 0;
+    m_inst_in_pipeline = 0;
     m_streamID = streamID;
     m_cta_id = cta_id;
     m_warp_id = wid;
@@ -252,6 +254,7 @@ class shd_warp_t {
     assert(m_stores_outstanding > 0);
     m_stores_outstanding--;
   }
+  unsigned stores_outstanding() const { return m_stores_outstanding; }
 
   unsigned num_inst_in_buffer() const {
     unsigned count = 0;
@@ -2267,7 +2270,9 @@ class shader_core_ctx : public core_t {
   void mem_instruction_stats(const warp_inst_t &inst);
   unsigned get_translation_page_size_bytes() const;
   void decrement_atomic_count(unsigned wid, unsigned n);
-  void inc_store_req(unsigned warp_id) { m_warp[warp_id]->inc_store_req(); }
+  void inc_store_req(unsigned warp_id) {
+    m_warp[warp_id]->inc_store_req();
+  }
   void dec_inst_in_pipeline(unsigned warp_id) {
     m_warp[warp_id]->dec_inst_in_pipeline();
   }  // also used in writeback()

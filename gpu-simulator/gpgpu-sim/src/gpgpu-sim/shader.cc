@@ -2381,16 +2381,6 @@ mem_stage_stall_type ldst_unit::process_memory_access_queue_l1cache(
           NULL) {
         l1_latency_queue[bank_id][m_config->m_L1D_config.l1_latency - 1] = mf;
 
-        if (mf->get_inst().is_store()) {
-          unsigned inc_ack =
-              (m_config->m_L1D_config.get_mshr_type() == SECTOR_ASSOC)
-                  ? (mf->get_data_size() / SECTOR_SIZE)
-                  : 1;
-
-          for (unsigned i = 0; i < inc_ack; ++i)
-            m_core->inc_store_req(inst.warp_id());
-        }
-
         inst.accessq_pop_back();
       } else {
         result = BK_CONF;
@@ -2419,6 +2409,39 @@ mem_stage_stall_type ldst_unit::process_memory_access_queue_l1cache(
 }
 
 void ldst_unit::L1_latency_queue_cycle() {
+  auto record_tlb_stall = [&](enum tlb_request_status tlb_status) {
+    if (m_stats->m_num_tlb_stalls) {
+      m_stats->m_num_tlb_stalls[m_sid]++;
+    }
+    if (m_stats->m_num_tlb_stall_ptw || m_stats->m_num_tlb_stall_mshr_fail ||
+        m_stats->m_num_tlb_stall_port_busy || m_stats->m_num_tlb_stall_pwq_full ||
+        m_stats->m_num_tlb_stall_other) {
+      switch (tlb_status) {
+        case TLB_MISS:
+        case TLB_MISS_PENDING:
+          if (m_stats->m_num_tlb_stall_ptw) m_stats->m_num_tlb_stall_ptw[m_sid]++;
+          break;
+        case TLB_RESERVATION_FAIL:
+          if (m_stats->m_num_tlb_stall_mshr_fail)
+            m_stats->m_num_tlb_stall_mshr_fail[m_sid]++;
+          break;
+        case TLB_PORT_BUSY:
+          if (m_stats->m_num_tlb_stall_port_busy)
+            m_stats->m_num_tlb_stall_port_busy[m_sid]++;
+          if (m_stats->m_num_tlb_stall_other) m_stats->m_num_tlb_stall_other[m_sid]++;
+          break;
+        case TLB_PAGE_WALK_QUEUE_FULL:
+          if (m_stats->m_num_tlb_stall_pwq_full)
+            m_stats->m_num_tlb_stall_pwq_full[m_sid]++;
+          if (m_stats->m_num_tlb_stall_other) m_stats->m_num_tlb_stall_other[m_sid]++;
+          break;
+        default:
+          if (m_stats->m_num_tlb_stall_other) m_stats->m_num_tlb_stall_other[m_sid]++;
+          break;
+      }
+    }
+  };
+
   for (unsigned int j = 0; j < m_config->m_L1D_config.l1_banks; j++) {
     if ((l1_latency_queue[j][0]) != NULL) {
       mem_fetch *mf_next = l1_latency_queue[j][0];
@@ -2426,6 +2449,7 @@ void ldst_unit::L1_latency_queue_cycle() {
       // TLB lookup if enabled
       new_addr_type access_addr = mf_next->get_addr();
       tlb_tag_array *active_tlb = get_active_data_tlb(access_addr);
+      bool tlb_ready_for_l1d = true;
       if (active_tlb != NULL) {
         enum tlb_request_status tlb_status =
             active_tlb->access(access_addr, mf_next,
@@ -2435,128 +2459,85 @@ void ldst_unit::L1_latency_queue_cycle() {
         if (tlb_status == TLB_HIT) {
           // TLB hit: translate address for L1D access
           access_addr = active_tlb->translate(access_addr);
+          mf_next->set_addr_and_update_hw_mapping(access_addr);
         } else {
-          // TLB miss, pending, or MSHR full: stall this request
-          // Handles: TLB_MISS, TLB_MISS_PENDING, TLB_RESERVATION_FAIL
-          // Track stall statistics
-          if (m_stats->m_num_tlb_stalls) {
-            m_stats->m_num_tlb_stalls[m_sid]++;
-          }
-          if (m_stats->m_num_tlb_stall_ptw ||
-              m_stats->m_num_tlb_stall_mshr_fail ||
-              m_stats->m_num_tlb_stall_port_busy ||
-              m_stats->m_num_tlb_stall_pwq_full ||
-              m_stats->m_num_tlb_stall_other) {
-            switch (tlb_status) {
-              case TLB_MISS:
-              case TLB_MISS_PENDING:
-                if (m_stats->m_num_tlb_stall_ptw)
-                  m_stats->m_num_tlb_stall_ptw[m_sid]++;
-                break;
-              case TLB_RESERVATION_FAIL:
-                if (m_stats->m_num_tlb_stall_mshr_fail)
-                  m_stats->m_num_tlb_stall_mshr_fail[m_sid]++;
-                break;
-              case TLB_PORT_BUSY:
-                if (m_stats->m_num_tlb_stall_port_busy)
-                  m_stats->m_num_tlb_stall_port_busy[m_sid]++;
-                if (m_stats->m_num_tlb_stall_other)
-                  m_stats->m_num_tlb_stall_other[m_sid]++;
-                break;
-              case TLB_PAGE_WALK_QUEUE_FULL:
-                if (m_stats->m_num_tlb_stall_pwq_full)
-                  m_stats->m_num_tlb_stall_pwq_full[m_sid]++;
-                if (m_stats->m_num_tlb_stall_other)
-                  m_stats->m_num_tlb_stall_other[m_sid]++;
-                break;
-              default:
-                if (m_stats->m_num_tlb_stall_other)
-                  m_stats->m_num_tlb_stall_other[m_sid]++;
-                break;
-            }
-          }
-          // Keep request in queue, will retry next cycle
-          continue;  // Skip to next bank
+          // TLB miss, pending, or resource failure: stall this request and
+          // retry in-place next cycle.
+          record_tlb_stall(tlb_status);
+          continue;
         }
       }
 
-      std::list<cache_event> events;
-      enum cache_request_status status =
-          m_L1D->access(access_addr, mf_next,
-                        m_core->get_gpu()->gpu_sim_cycle +
-                            m_core->get_gpu()->gpu_tot_sim_cycle,
-                        events);
+      if (tlb_ready_for_l1d) {
+        // Match non-latency L1D path: only attempt cache access when data port
+        // bandwidth is available. Accessing without this gate can induce
+        // persistent RESERVATION_FAIL retries on latency-queue head entries.
+        if (!m_L1D->data_port_free()) {
+          continue;
+        }
 
-      bool write_sent = was_write_sent(events);
-      bool read_sent = was_read_sent(events);
+        std::list<cache_event> events;
+        enum cache_request_status status =
+            m_L1D->access(access_addr, mf_next,
+                          m_core->get_gpu()->gpu_sim_cycle +
+                              m_core->get_gpu()->gpu_tot_sim_cycle,
+                          events);
 
-      if (status == HIT) {
-        assert(!read_sent);
-        l1_latency_queue[j][0] = NULL;
-        if (mf_next->get_inst().is_load()) {
-          for (unsigned r = 0; r < MAX_OUTPUT_VALUES; r++)
-            if (mf_next->get_inst().out[r] > 0) {
-              assert(m_pending_writes[mf_next->get_inst().warp_id()]
-                                     [mf_next->get_inst().out[r]] > 0);
-              unsigned still_pending =
-                  --m_pending_writes[mf_next->get_inst().warp_id()]
-                                    [mf_next->get_inst().out[r]];
-              if (!still_pending) {
-                m_pending_writes[mf_next->get_inst().warp_id()].erase(
-                    mf_next->get_inst().out[r]);
-                m_scoreboard->releaseRegister(mf_next->get_inst().warp_id(),
-                                              mf_next->get_inst().out[r]);
-                m_core->warp_inst_complete(mf_next->get_inst());
-              }
-            }
+        bool write_sent = was_write_sent(events);
+        bool read_sent = was_read_sent(events);
 
-          // release LDGSTS
-          if (mf_next->get_inst().m_is_ldgsts) {
-            m_pending_ldgsts[mf_next->get_inst().warp_id()]
-                            [mf_next->get_inst().pc]
-                            [mf_next->get_inst().get_addr(0)]--;
-            if (m_pending_ldgsts[mf_next->get_inst().warp_id()]
-                                [mf_next->get_inst().pc]
-                                [mf_next->get_inst().get_addr(0)] == 0) {
-              m_core->unset_depbar(mf_next->get_inst());
-            }
+        if (write_sent) {
+          unsigned inc_ack = (m_config->m_L1D_config.get_mshr_type() == SECTOR_ASSOC)
+                                 ? (mf_next->get_data_size() / SECTOR_SIZE)
+                                 : 1;
+          for (unsigned i = 0; i < inc_ack; ++i) {
+            m_core->inc_store_req(mf_next->get_wid());
           }
         }
 
-        // For write hit in WB policy
-        if (mf_next->get_inst().is_store() && !write_sent) {
-          unsigned dec_ack =
-              (m_config->m_L1D_config.get_mshr_type() == SECTOR_ASSOC)
-                  ? (mf_next->get_data_size() / SECTOR_SIZE)
-                  : 1;
+        if (status == HIT) {
+          assert(!read_sent);
+          l1_latency_queue[j][0] = NULL;
+          if (mf_next->get_inst().is_load()) {
+            for (unsigned r = 0; r < MAX_OUTPUT_VALUES; r++)
+              if (mf_next->get_inst().out[r] > 0) {
+                assert(m_pending_writes[mf_next->get_inst().warp_id()]
+                                       [mf_next->get_inst().out[r]] > 0);
+                unsigned still_pending =
+                    --m_pending_writes[mf_next->get_inst().warp_id()]
+                                      [mf_next->get_inst().out[r]];
+                if (!still_pending) {
+                  m_pending_writes[mf_next->get_inst().warp_id()].erase(
+                      mf_next->get_inst().out[r]);
+                  m_scoreboard->releaseRegister(mf_next->get_inst().warp_id(),
+                                                mf_next->get_inst().out[r]);
+                  m_core->warp_inst_complete(mf_next->get_inst());
+                }
+              }
 
-          mf_next->set_reply();
+            // release LDGSTS
+            if (mf_next->get_inst().m_is_ldgsts) {
+              m_pending_ldgsts[mf_next->get_inst().warp_id()]
+                              [mf_next->get_inst().pc]
+                              [mf_next->get_inst().get_addr(0)]--;
+              if (m_pending_ldgsts[mf_next->get_inst().warp_id()]
+                                  [mf_next->get_inst().pc]
+                                  [mf_next->get_inst().get_addr(0)] == 0) {
+                m_core->unset_depbar(mf_next->get_inst());
+              }
+            }
+          }
 
-          for (unsigned i = 0; i < dec_ack; ++i) m_core->store_ack(mf_next);
-        }
+          if (!write_sent) delete mf_next;
 
-        if (!write_sent) delete mf_next;
-
-      } else if (status == RESERVATION_FAIL) {
-        assert(!read_sent);
-        assert(!write_sent);
-      } else {
-        assert(status == MISS || status == HIT_RESERVED);
-        l1_latency_queue[j][0] = NULL;
-        if (m_config->m_L1D_config.get_write_policy() != WRITE_THROUGH &&
-            mf_next->get_inst().is_store() &&
-            (m_config->m_L1D_config.get_write_allocate_policy() ==
-                 FETCH_ON_WRITE ||
-             m_config->m_L1D_config.get_write_allocate_policy() ==
-                 LAZY_FETCH_ON_READ) &&
-            !was_writeallocate_sent(events)) {
-          unsigned dec_ack =
-              (m_config->m_L1D_config.get_mshr_type() == SECTOR_ASSOC)
-                  ? (mf_next->get_data_size() / SECTOR_SIZE)
-                  : 1;
-          mf_next->set_reply();
-          for (unsigned i = 0; i < dec_ack; ++i) m_core->store_ack(mf_next);
-          if (!write_sent && !read_sent) delete mf_next;
+        } else if (status == RESERVATION_FAIL) {
+          assert(!read_sent);
+          assert(!write_sent);
+        } else {
+          assert(status == MISS || status == HIT_RESERVED);
+          l1_latency_queue[j][0] = NULL;
+          // The request ownership has moved into cache/MSHR structures on miss-like
+          // outcomes; deleting here can free an in-flight mem_fetch.
         }
       }
     }
@@ -4440,6 +4421,7 @@ void shader_core_ctx::store_ack(class mem_fetch *mf) {
          ((m_config->gpgpu_perfect_mem || m_memory_config->SST_mode) &&
           mf->get_is_write()));
   unsigned warp_id = mf->get_wid();
+  if (m_warp[warp_id]->stores_outstanding() == 0) return;
   m_warp[warp_id]->dec_store_req();
 }
 
@@ -4531,6 +4513,21 @@ void shd_warp_t::print(FILE *fout) const {
     }
     fprintf(fout, ") ");
     fprintf(fout, " active=%s", m_active_threads.to_string().c_str());
+    fprintf(fout, " wait[b:%u m:%u l:%u a:%u]",
+            m_shader->warp_waiting_at_barrier(m_warp_id) ? 1 : 0,
+            m_membar ? 1 : 0, m_waiting_ldgsts ? 1 : 0,
+            (m_n_atomic > 0) ? 1 : 0);
+    if (m_ibuffer[m_next].m_valid && m_ibuffer[m_next].m_inst) {
+      const warp_inst_t *next_ibuf_inst =
+          static_cast<const warp_inst_t *>(m_ibuffer[m_next].m_inst);
+      fprintf(fout, " ibuf[pc:0x%04llx op:%u]",
+              (unsigned long long)next_ibuf_inst->pc,
+              (unsigned)next_ibuf_inst->op);
+    } else if (m_ibuffer[m_next].m_valid) {
+      fprintf(fout, " ibuf[invalid]");
+    } else {
+      fprintf(fout, " ibuf[empty]");
+    }
     fprintf(fout, " last fetched @ %5llu", m_last_fetch);
     if (m_imiss_pending) fprintf(fout, " i-miss pending");
     fprintf(fout, "\n");

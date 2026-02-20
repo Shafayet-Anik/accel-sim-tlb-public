@@ -89,6 +89,7 @@ class gpgpu_sim_wrapper {
 #endif
 
 bool g_interactive_debugger_enabled = false;
+static const unsigned kDeadlockNoProgressThreshold = 4;
 
 tr1_hash_map<new_addr_type, unsigned> address_random_interleaving;
 
@@ -1095,6 +1096,7 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   gpu_completed_cta = 0;
   m_total_cta_launched = 0;
   gpu_deadlock = false;
+  deadlock_consecutive_no_progress_checks = 0;
 
   gpu_stall_dramfull = 0;
   gpu_stall_icnt2sh = 0;
@@ -1288,6 +1290,7 @@ void gpgpu_sim::init() {
   gpu_sim_cycle = 0;
   gpu_sim_insn = 0;
   last_gpu_sim_insn = 0;
+  deadlock_consecutive_no_progress_checks = 0;
   m_total_cta_launched = 0;
   gpu_completed_cta = 0;
   partiton_reqs_in_parallel = 0;
@@ -1380,10 +1383,11 @@ void gpgpu_sim::deadlock_check() {
     fflush(stdout);
     printf(
         "\n\nGPGPU-Sim uArch: ERROR ** deadlock detected: last writeback core "
-        "%u @ gpu_sim_cycle %u (+ gpu_tot_sim_cycle %u) (%u cycles ago)\n",
+        "%u @ gpu_sim_cycle %u (+ gpu_tot_sim_cycle %llu) (%u cycles ago) "
+        "[%u consecutive no-progress checks]\n",
         gpu_sim_insn_last_update_sid, (unsigned)gpu_sim_insn_last_update,
-        (unsigned)(gpu_tot_sim_cycle - gpu_sim_cycle),
-        (unsigned)(gpu_sim_cycle - gpu_sim_insn_last_update));
+        gpu_tot_sim_cycle, (unsigned)(gpu_sim_cycle - gpu_sim_insn_last_update),
+        deadlock_consecutive_no_progress_checks);
     unsigned num_cores = 0;
     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
       unsigned not_completed = m_cluster[i]->get_not_completed();
@@ -1412,6 +1416,7 @@ void gpgpu_sim::deadlock_check() {
       printf("GPGPU-Sim uArch DEADLOCK:  iterconnect contains traffic\n");
       icnt_display_state(stdout);
     }
+    // Dump per-core pipeline state to surface warp-level stall reasons.
     printf(
         "\nRe-run the simulator in gdb and use debug routines in .gdbinit to "
         "debug this\n");
@@ -1820,7 +1825,6 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
       inst.space.get_type() == param_space_local) {
     unsigned page_size_bytes = get_translation_page_size_bytes();
     unsigned num_pages = inst.count_unique_pages(page_size_bytes);
-
 
     if (num_pages > 0) {
       unsigned bucket = 0;
@@ -2391,9 +2395,14 @@ void gpgpu_sim::cycle() {
     if (!(gpu_sim_cycle % 50000)) {
       // deadlock detection
       if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-        gpu_deadlock = true;
+        deadlock_consecutive_no_progress_checks++;
+        if (deadlock_consecutive_no_progress_checks >=
+            kDeadlockNoProgressThreshold) {
+          gpu_deadlock = true;
+        }
       } else {
         last_gpu_sim_insn = gpu_sim_insn;
+        deadlock_consecutive_no_progress_checks = 0;
       }
     }
     try_snap_shot(gpu_sim_cycle);
@@ -2584,9 +2593,14 @@ void sst_gpgpu_sim::SST_cycle() {
   if (!(gpu_sim_cycle % 20000)) {
     // deadlock detection
     if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-      gpu_deadlock = true;
+      deadlock_consecutive_no_progress_checks++;
+      if (deadlock_consecutive_no_progress_checks >=
+          kDeadlockNoProgressThreshold) {
+        gpu_deadlock = true;
+      }
     } else {
       last_gpu_sim_insn = gpu_sim_insn;
+      deadlock_consecutive_no_progress_checks = 0;
     }
   }
   try_snap_shot(gpu_sim_cycle);

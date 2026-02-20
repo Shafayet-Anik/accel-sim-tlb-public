@@ -289,6 +289,15 @@ void memory_partition_unit::simple_dram_model_cycle() {
       MEMPART_DPRINTF(
           "Issue mem_fetch request %p from sub partition %d to dram\n", mf,
           spid);
+      unsigned owner_global_spid = m_sub_partition[spid]->get_id();
+      if (mf->get_sub_partition_id() != owner_global_spid) {
+        // Keep request routing metadata consistent with the queue that issues it.
+        // This prevents stale chip/sub-partition fields from sending a request
+        // to a mismatched DRAM channel.
+        mf->set_partition(owner_global_spid);
+        mf->set_chip(owner_global_spid /
+                     m_config->m_n_sub_partition_per_memory_channel);
+      }
       dram_delay_t d;
       d.req = mf;
       d.ready_cycle = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
@@ -351,6 +360,12 @@ void memory_partition_unit::dram_cycle() {
       MEMPART_DPRINTF(
           "Issue mem_fetch request %p from sub partition %d to dram\n", mf,
           spid);
+      unsigned owner_global_spid = m_sub_partition[spid]->get_id();
+      if (mf->get_sub_partition_id() != owner_global_spid) {
+        mf->set_partition(owner_global_spid);
+        mf->set_chip(owner_global_spid /
+                     m_config->m_n_sub_partition_per_memory_channel);
+      }
       dram_delay_t d;
       d.req = mf;
       d.ready_cycle = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
@@ -367,8 +382,8 @@ void memory_partition_unit::dram_cycle() {
   // DRAM latency queue
   if (!m_dram_latency_queue.empty() &&
       ((m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle) >=
-       m_dram_latency_queue.front().ready_cycle) &&
-      !m_dram->full(m_dram_latency_queue.front().req->is_write())) {
+       m_dram_latency_queue.front().ready_cycle)) {
+    if (m_dram->full(m_dram_latency_queue.front().req->is_write())) return;
     mem_fetch *mf = m_dram_latency_queue.front().req;
     m_dram_latency_queue.pop_front();
     m_dram->push(mf);
@@ -774,7 +789,6 @@ memory_sub_partition::breakdown_request_to_sector_requests(mem_fetch *mf) {
             mf->is_write(), m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle,
             mf->get_wid(), mf->get_sid(), mf->get_tpc(), mf,
             mf->get_streamID());
-
         result.push_back(n_mf);
       }
     }

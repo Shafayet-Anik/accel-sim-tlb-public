@@ -18,6 +18,8 @@ CLAUDE.md
 TLB_IMPLEMENTATION_PLAN.md
 log_files/
 *.log
+\#*\#
+*.out
 traces
 
 # Simulation results and artifacts

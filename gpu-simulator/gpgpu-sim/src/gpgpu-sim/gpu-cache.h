@@ -1050,7 +1050,6 @@ class mshr_table {
   void display(FILE *fp) const;
   // Returns true if there is a pending read after write
   bool is_read_after_write_pending(new_addr_type block_addr);
-
   void check_mshr_parameters(unsigned num_entries, unsigned max_merged) {
     assert(m_num_entries == num_entries &&
            "Change of MSHR parameters between kernels is not allowed");
@@ -1348,7 +1347,6 @@ class baseline_cache : public cache_t {
   void get_sub_stats_pw(struct cache_sub_stats_pw &css) const {
     m_stats.get_sub_stats_pw(css);
   }
-
   // accessors for cache bandwidth availability
   bool data_port_free() const {
     return m_bandwidth_management.data_port_free();

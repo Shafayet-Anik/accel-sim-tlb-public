@@ -75,9 +75,17 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   icnt_flit_size = config->icnt_flit_size;
   original_mf = m_original_mf;
   original_wr_mf = m_original_wr_mf;
-  if (m_original_mf) {
-    m_raw_addr.chip = m_original_mf->get_tlx_addr().chip;
-    m_raw_addr.sub_partition = m_original_mf->get_tlx_addr().sub_partition;
+  // Preserve routing metadata from origin only for writeback traffic.
+  // For normal requests, keep mapping decoded from the current (possibly
+  // translated) address to avoid stale chip/sub-partition assignments.
+  if (m_access.get_type() == L1_WRBK_ACC || m_access.get_type() == L2_WRBK_ACC) {
+    if (m_original_mf) {
+      m_raw_addr.chip = m_original_mf->get_tlx_addr().chip;
+      m_raw_addr.sub_partition = m_original_mf->get_tlx_addr().sub_partition;
+    } else if (m_original_wr_mf) {
+      m_raw_addr.chip = m_original_wr_mf->get_tlx_addr().chip;
+      m_raw_addr.sub_partition = m_original_wr_mf->get_tlx_addr().sub_partition;
+    }
   }
 }
 
@@ -115,6 +123,18 @@ void mem_fetch::set_status(enum mem_fetch_status status,
                            unsigned long long cycle) {
   m_status = status;
   m_status_change = cycle;
+}
+
+void mem_fetch::set_addr(new_addr_type addr) {
+  m_access.set_addr(addr);
+}
+
+void mem_fetch::set_addr_and_update_hw_mapping(new_addr_type addr) {
+  m_access.set_addr(addr);
+  if (!m_mem_config->is_SST_mode()) {
+    m_mem_config->m_address_mapping.addrdec_tlx(addr, &m_raw_addr);
+    m_partition_addr = m_mem_config->m_address_mapping.partition_address(addr);
+  }
 }
 
 bool mem_fetch::isatomic() const {

@@ -617,9 +617,10 @@ const warp_inst_t *trace_shader_core_ctx::get_next_inst(unsigned warp_id,
       static_cast<trace_shd_warp_t *>(m_warp[warp_id]);
   const trace_warp_inst_t *ret = m_trace_warp->get_next_trace_inst();
   if (m_trace_warp->trace_done()) {
-    if (!m_warp[warp_id]->inst_in_pipeline() &&
-        m_warp[warp_id]->stores_done() &&
-        !m_scoreboard->pendingWrites(warp_id)) {
+    bool inst_done = !m_warp[warp_id]->inst_in_pipeline();
+    bool stores_done = m_warp[warp_id]->stores_done();
+    bool writes_done = !m_scoreboard->pendingWrites(warp_id);
+    if (inst_done && stores_done && writes_done) {
       for (unsigned t = 0; t < m_warp_size; t++) {
         if (m_warp[warp_id]->test_active(t)) {
           m_warp[warp_id]->set_completed(t);

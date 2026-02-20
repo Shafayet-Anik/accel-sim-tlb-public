@@ -245,9 +245,13 @@ dram_req_t::dram_req_t(class mem_fetch *mf, unsigned banks,
 }
 
 void dram_t::push(class mem_fetch *data) {
+  if (id != data->get_tlx_addr().chip) {
+    // Keep routing metadata consistent with the current address before enqueueing
+    // into this DRAM partition.
+    data->set_addr_and_update_hw_mapping(data->get_addr());
+  }
   assert(id == data->get_tlx_addr()
                    .chip);  // Ensure request is in correct memory partition
-
   dram_req_t *mrq =
       new dram_req_t(data, m_config->nbk, m_config->dram_bnk_indexing_policy,
                      m_memory_partition_unit->get_mgpu());

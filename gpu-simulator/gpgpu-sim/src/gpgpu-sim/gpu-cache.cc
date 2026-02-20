@@ -254,8 +254,10 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
   unsigned invalid_line = (unsigned)-1;
   unsigned valid_line = (unsigned)-1;
   unsigned long long valid_timestamp = (unsigned)-1;
+  unsigned fallback_modified_line = (unsigned)-1;
+  unsigned long long fallback_modified_timestamp = (unsigned)-1;
 
-  bool all_reserved = true;
+  bool has_unreserved_line = false;
   // check for hit or pending hit
   for (unsigned way = 0; way < m_config.m_assoc; way++) {
     unsigned index = set_index * m_config.m_assoc + way;
@@ -284,6 +286,7 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
       }
     }
     if (!line->is_reserved_line()) {
+      has_unreserved_line = true;
       // percentage of dirty lines in the cache
       // number of dirty lines / total lines in the cache
       float dirty_line_percentage =
@@ -295,7 +298,6 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
       // reach the limit.
       if (!line->is_modified_line() ||
           dirty_line_percentage >= m_config.m_wr_percent) {
-        all_reserved = false;
         if (line->is_invalid_line()) {
           invalid_line = index;
         } else {
@@ -312,10 +314,24 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
             }
           }
         }
+      } else {
+        // Keep a fallback victim to avoid deadlock when a set has only
+        // modified lines and wr_percent filtering blocks all of them.
+        if (m_config.m_replacement_policy == LRU) {
+          if (line->get_last_access_time() < fallback_modified_timestamp) {
+            fallback_modified_timestamp = line->get_last_access_time();
+            fallback_modified_line = index;
+          }
+        } else if (m_config.m_replacement_policy == FIFO) {
+          if (line->get_alloc_time() < fallback_modified_timestamp) {
+            fallback_modified_timestamp = line->get_alloc_time();
+            fallback_modified_line = index;
+          }
+        }
       }
     }
   }
-  if (all_reserved) {
+  if (!has_unreserved_line) {
     assert(m_config.m_alloc_policy == ON_MISS);
     return RESERVATION_FAIL;  // miss and not enough space in cache to allocate
                               // on miss
@@ -325,6 +341,8 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
     idx = invalid_line;
   } else if (valid_line != (unsigned)-1) {
     idx = valid_line;
+  } else if (fallback_modified_line != (unsigned)-1) {
+    idx = fallback_modified_line;
   } else
     abort();  // if an unreserved block exists, it is either invalid or
               // replaceable
@@ -1561,7 +1579,7 @@ enum cache_request_status data_cache::wr_miss_wa_naive(
   mem_fetch *n_mf = new mem_fetch(
       *ma, NULL, mf->get_streamID(), mf->get_ctrl_size(), mf->get_wid(),
       mf->get_sid(), mf->get_tpc(), mf->get_mem_config(),
-      m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
+      m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle, mf);
 
   bool do_miss = false;
   bool wb = false;

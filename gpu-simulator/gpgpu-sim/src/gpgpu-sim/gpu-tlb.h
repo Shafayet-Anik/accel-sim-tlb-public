@@ -554,11 +554,17 @@ class tlb_mshr_table {
   // Check if VPN already has pending page walk
   bool probe(new_addr_type vpn) const;
 
+  // Check if this exact request is already merged for this VPN.
+  bool has_request(new_addr_type vpn, mem_fetch *mf) const;
+
   // Check if can allocate/merge for this VPN
   bool full(new_addr_type vpn) const;
 
   // Add or merge request for this VPN
   void add(new_addr_type vpn, mem_fetch *mf);
+
+  // Remove a previously added request (used to rollback failed walk enqueue)
+  void remove(new_addr_type vpn, mem_fetch *mf);
 
   // Mark page walk complete, entry ready to fill TLB
   void mark_ready(new_addr_type vpn);

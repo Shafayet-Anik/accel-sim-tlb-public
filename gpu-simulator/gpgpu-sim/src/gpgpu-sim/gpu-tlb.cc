@@ -1345,6 +1345,12 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (m_mshrs) {
     // MSHR-based miss handling
     bool mshr_hit = m_mshrs->probe(vpn);
+    if (mshr_hit && m_mshrs->has_request(vpn, mf)) {
+      // Already tracked by this VPN's MSHR entry; do not re-merge on retries.
+      m_stall_count++;
+      update_stats(false, false, true, count_unique_l1_access);
+      return TLB_MISS_PENDING;
+    }
     bool mshr_avail = !m_mshrs->full(vpn);
 
     if (mshr_hit && mshr_avail) {
@@ -1374,6 +1380,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
               vpn, mf, cycle, m_page_walk_config,
               m_config.get_page_size_type());
           if (!success) {
+            // Roll back the just-added MSHR entry because no walk was enqueued.
+            m_mshrs->remove(vpn, mf);
             // Queue full, return stall status
             m_stall_count++;
             update_stats(false, false, true, count_unique_l1_access);
@@ -2112,6 +2120,18 @@ bool tlb_mshr_table::probe(new_addr_type vpn) const {
   return m_data.find(vpn) != m_data.end();
 }
 
+bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf) const {
+  table::const_iterator iter = m_data.find(vpn);
+  if (iter == m_data.end()) return false;
+
+  const mshr_entry &entry = iter->second;
+  for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+       it != entry.m_list.end(); ++it) {
+    if (*it == mf) return true;
+  }
+  return false;
+}
+
 bool tlb_mshr_table::full(new_addr_type vpn) const {
   table::const_iterator iter = m_data.find(vpn);
   
@@ -2140,6 +2160,36 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf) {
     new_entry.m_list.push_back(mf);
     new_entry.m_ready = false;
     m_data[vpn] = new_entry;
+  }
+}
+
+void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf) {
+  table::iterator iter = m_data.find(vpn);
+  assert(iter != m_data.end());
+
+  mshr_entry &entry = iter->second;
+  bool removed = false;
+  for (std::list<mem_fetch *>::iterator it = entry.m_list.begin();
+       it != entry.m_list.end(); ++it) {
+    if (*it == mf) {
+      entry.m_list.erase(it);
+      removed = true;
+      break;
+    }
+  }
+  assert(removed);
+
+  if (entry.m_list.empty()) {
+    if (entry.m_ready) {
+      for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
+           qit != m_current_response.end(); ++qit) {
+        if (*qit == vpn) {
+          m_current_response.erase(qit);
+          break;
+        }
+      }
+    }
+    m_data.erase(iter);
   }
 }
 
