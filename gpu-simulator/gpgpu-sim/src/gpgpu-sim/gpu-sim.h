@@ -495,6 +495,7 @@ class gpgpu_sim_config : public power_config,
   bool gpgpu_flush_l1_cache;
   bool gpgpu_flush_l2_cache;
   bool gpu_deadlock_detect;
+  bool gpu_deadlock_debug;
   int gpgpu_frfcfs_dram_sched_queue_size;
   int gpgpu_cflog_interval;
   char *gpgpu_clock_domains;
@@ -602,6 +603,7 @@ class gpgpu_sim : public gpgpu_t {
   void print_stats(unsigned long long streamID);
   void update_stats();
   void deadlock_check();
+  void deadlock_debug_dump() const;
   void inc_completed_cta() { gpu_completed_cta++; }
   void get_pdom_stack_top_info(unsigned sid, unsigned tid, unsigned *pc,
                                unsigned *rpc);

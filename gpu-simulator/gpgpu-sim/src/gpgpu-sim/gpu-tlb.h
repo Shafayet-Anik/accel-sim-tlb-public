@@ -388,6 +388,8 @@ class page_walk_tracker {
                               page_size_t page_size = PAGE_4KB);
   bool is_parallel_walker_queue_full() const;
   unsigned get_num_active_walkers() const;
+  unsigned get_walk_queue_depth() const;
+  unsigned get_walk_queue_capacity() const;
 
   // Process page walks - returns list of completed VPNs
   std::list<new_addr_type> cycle(unsigned long long current_cycle);
@@ -664,6 +666,9 @@ class tlb_tag_array {
   // Print detailed TLB statistics including MSHR stats
   void print_stats(FILE *fp) const;
 
+  // Compact state dump used by GPU deadlock diagnostics.
+  void deadlock_debug_dump(FILE *fp) const;
+
   // Get VPN from virtual address (using bit shift for efficiency)
   new_addr_type get_vpn(new_addr_type vaddr) const {
     return vaddr >> m_config.get_page_offset_bits();
@@ -753,6 +758,9 @@ class tlb_tag_array {
   unsigned long long m_forwarded_access_count;
   unsigned long long m_forwarded_hit_count;
   unsigned long long m_forwarded_miss_count;
+  // Per-set counters for shared-L2 forwarded requests (one count per mem_fetch).
+  std::vector<unsigned long long> m_forwarded_set_access_count;
+  std::vector<unsigned long long> m_forwarded_set_miss_count;
   unsigned long long m_stall_count;
   unsigned long long m_l2_hit_count;  // Hits in L2 after L1 miss
   // MSHR statistics

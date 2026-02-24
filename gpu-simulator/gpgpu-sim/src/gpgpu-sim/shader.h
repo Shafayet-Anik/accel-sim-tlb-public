@@ -2121,6 +2121,14 @@ class shader_core_stats : public shader_core_stats_pod {
     return total;
   }
 
+  // Thread-level memory instructions (active-thread weighted), used for
+  // memory-instruction-normalized MPKI style metrics.
+  unsigned long long get_total_thread_mem_insts() const {
+    return (unsigned long long)gpgpu_n_load_insn +
+           (unsigned long long)gpgpu_n_store_insn +
+           (unsigned long long)gpgpu_n_param_insn;
+  }
+
   void record_unique_tlb_vpn_4kb(new_addr_type vpn) {
     m_unique_tlb_vpn_4kb.insert(vpn);
   }
@@ -2804,6 +2812,7 @@ class simt_core_cluster {
                                unsigned *rpc) const;
   unsigned max_cta(const kernel_info_t &kernel);
   unsigned get_not_completed() const;
+  unsigned get_not_completed(unsigned sid) const;
   void print_not_completed(FILE *fp) const;
   unsigned get_n_active_cta() const;
   unsigned get_n_active_sms() const;
