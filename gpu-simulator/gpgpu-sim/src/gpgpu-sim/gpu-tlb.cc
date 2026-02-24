@@ -640,6 +640,20 @@ unsigned page_walk_tracker::get_num_active_walkers() const {
   return count;
 }
 
+unsigned page_walk_tracker::get_walk_queue_depth() const {
+  if (!m_parallel_mode_enabled || m_walk_queue == NULL) {
+    return 0;
+  }
+  return m_walk_queue->size();
+}
+
+unsigned page_walk_tracker::get_walk_queue_capacity() const {
+  if (!m_parallel_mode_enabled || m_walk_queue == NULL) {
+    return 0;
+  }
+  return m_walk_queue->get_max_size();
+}
+
 unsigned long long page_walk_tracker::get_queue_full_stalls() const {
   if (m_walk_queue) {
     return m_walk_queue->get_queue_full_stalls();
@@ -696,8 +710,9 @@ bool page_walk_tracker::pwc_lookup(new_addr_type vpn, unsigned level) {
       hits = &m_pwc_l3_hits;
       misses = &m_pwc_l3_misses;
     } else {
-      // Level 3 (PT) not cached in multi-level PWC
-      m_pwc_misses++;
+      // Level 3 (PT) is intentionally not cached in multi-level PWC.
+      // Do not count this as a PWC miss; otherwise "Total PWC Misses"
+      // includes non-PWC events and diverges from per-level misses.
       return false;
     }
 
@@ -1135,6 +1150,8 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_forwarded_access_count = 0;
   m_forwarded_hit_count = 0;
   m_forwarded_miss_count = 0;
+  m_forwarded_set_access_count.assign(m_config.get_num_sets(), 0);
+  m_forwarded_set_miss_count.assign(m_config.get_num_sets(), 0);
   m_stall_count = 0;
   m_l2_hit_count = 0;
   m_mshr_hits = 0;
@@ -1236,6 +1253,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     mf->mark_l2_tlb_accounted();
     count_forwarded_l2_request = true;
     m_forwarded_access_count++;
+    unsigned set_idx = get_set_index(vpn);
+    if (set_idx < m_forwarded_set_access_count.size()) {
+      m_forwarded_set_access_count[set_idx]++;
+    }
   }
 
   // Step 0: Check port availability (before any TLB access)
@@ -1277,6 +1298,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   } else {
     m_access_count++;
   }
+  const bool count_local_counter_event = !is_l1_tlb || count_unique_l1_access;
 
   // Check if VPN is in TLB
   int entry_idx = find_entry(vpn);
@@ -1284,7 +1306,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (entry_idx >= 0) {
     // TLB HIT
     m_entries[entry_idx].m_last_access_time = cycle;
-    m_hit_count++;
+    if (count_local_counter_event) {
+      m_hit_count++;
+    }
     if (count_forwarded_l2_request) {
       m_forwarded_hit_count++;
     }
@@ -1369,7 +1393,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     } else if (!mshr_hit && mshr_avail) {
       // MSHR MISS: Allocate new entry and start page walk
       m_mshrs->add(vpn, mf);
-      m_miss_count++;
+      if (count_local_counter_event) {
+        m_miss_count++;
+      }
 
 
       // Initiate page walk (parallel if enabled, otherwise sequential)
@@ -1390,6 +1416,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           if (is_shared_l2) {
             // Shared-L2 true misses are misses that actually start a page walk.
             m_forwarded_miss_count++;
+            unsigned set_idx = get_set_index(vpn);
+            if (set_idx < m_forwarded_set_miss_count.size()) {
+              m_forwarded_set_miss_count[set_idx]++;
+            }
           }
         } else {
           // Sequential multi-level walk
@@ -1398,6 +1428,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                         m_config.get_page_size_type());
           if (is_shared_l2) {
             m_forwarded_miss_count++;
+            unsigned set_idx = get_set_index(vpn);
+            if (set_idx < m_forwarded_set_miss_count.size()) {
+              m_forwarded_set_miss_count[set_idx]++;
+            }
           }
         }
       } else {
@@ -1406,6 +1440,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                            m_config.get_miss_penalty());
         if (is_shared_l2) {
           m_forwarded_miss_count++;
+          unsigned set_idx = get_set_index(vpn);
+          if (set_idx < m_forwarded_set_miss_count.size()) {
+            m_forwarded_set_miss_count[set_idx]++;
+          }
         }
       }
 
@@ -1444,7 +1482,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     }
 
     // New TLB MISS - initiate page walk
-    m_miss_count++;
+    if (count_local_counter_event) {
+      m_miss_count++;
+    }
 
     // Initiate page walk (parallel if enabled, otherwise sequential)
     if (m_page_walk_config.is_enabled()) {
@@ -1702,6 +1742,10 @@ void tlb_tag_array::print(FILE *fp) const {
           : m_hit_count;
   const unsigned long long misses_to_print =
       use_forwarded_l2_counters ? m_forwarded_miss_count : m_miss_count;
+  unsigned valid_entries = 0;
+  for (unsigned i = 0; i < m_entries.size(); i++) {
+    if (m_entries[i].m_valid) valid_entries++;
+  }
 
   fprintf(fp, "Total Accesses:  %llu\n", accesses_to_print);
   fprintf(fp, "Total Hits:      %llu\n", hits_to_print);
@@ -1719,6 +1763,22 @@ void tlb_tag_array::print(FILE *fp) const {
             hit_rate * 100.0f);
     fprintf(fp, "Miss Rate:       %.4f (%.2f%%)\n", miss_rate,
             miss_rate * 100.0f);
+    fprintf(fp, "Occupancy:       %u / %u (%.2f%%)\n", valid_entries,
+            m_config.get_num_entries(),
+            (float)valid_entries / (float)m_config.get_num_entries() * 100.0f);
+
+    // Forwarded-request normalized miss metrics for shared L2 TLB.
+    // This captures "L2 TLB misses per forwarded memory request from L1".
+    if (use_forwarded_l2_counters) {
+      double misses_per_forwarded_req =
+          (double)misses_to_print / (double)accesses_to_print;
+      double misses_per_kilo_forwarded_req =
+          misses_per_forwarded_req * 1000.0;
+      fprintf(fp, "TLB_MemReq:      %llu\n", accesses_to_print);
+      fprintf(fp, "Misses/ForwardedReq: %.6f\n", misses_per_forwarded_req);
+      fprintf(fp, "MPKFR (L2):      %.4f\n", misses_per_kilo_forwarded_req);
+
+    }
 
     if (m_l2_tlb != NULL && misses_to_print > 0) {
       float l2_hit_rate = (float)m_l2_hit_count / (float)misses_to_print;
@@ -1727,6 +1787,15 @@ void tlb_tag_array::print(FILE *fp) const {
     }
 
     if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+      unsigned long long total_thread_mem_insts =
+          m_stats->get_total_thread_mem_insts();
+      if (total_thread_mem_insts > 0) {
+        double mpki_mem_inst =
+            (double)misses_to_print / (double)total_thread_mem_insts * 1000.0;
+        fprintf(fp, "L2_TLB_MPKI_MemInst: %.4f\n", mpki_mem_inst);
+        fprintf(fp, "L2_TLB_MPKI_MemInst_Denom: %llu\n",
+                total_thread_mem_insts);
+      }
       unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
       if (total_thread_insts > 0) {
         double mpki =
@@ -1761,6 +1830,28 @@ void tlb_tag_array::print(FILE *fp) const {
           m_config.get_page_size_KB(), m_config.get_page_size_bytes());
   fprintf(fp, "Lookup Latency:  %u cycles\n", m_config.get_lookup_latency());
   fprintf(fp, "Miss Penalty:    %u cycles\n", m_config.get_miss_penalty());
+
+  if (use_forwarded_l2_counters) {
+    fprintf(fp, "\nPer-Set Forwarded Stats:\n");
+    for (unsigned set = 0; set < m_forwarded_set_access_count.size(); set++) {
+      const unsigned long long set_accesses = m_forwarded_set_access_count[set];
+      const unsigned long long set_misses =
+          (set < m_forwarded_set_miss_count.size())
+              ? m_forwarded_set_miss_count[set]
+              : 0;
+      const unsigned long long set_hits =
+          (set_accesses >= set_misses) ? (set_accesses - set_misses) : 0;
+      const double set_hit_rate =
+          (set_accesses > 0) ? ((double)set_hits / (double)set_accesses) : 0.0;
+      const double set_miss_rate =
+          (set_accesses > 0) ? ((double)set_misses / (double)set_accesses) : 0.0;
+      fprintf(fp,
+              "  Set[%u]: Accesses=%llu Hits=%llu Misses=%llu "
+              "HitRate=%.2f%% MissRate=%.2f%%\n",
+              set, set_accesses, set_hits, set_misses, set_hit_rate * 100.0,
+              set_miss_rate * 100.0);
+    }
+  }
 
   // Print port configuration and statistics if enabled
   if (m_config.is_port_modeling_enabled()) {
@@ -2003,19 +2094,65 @@ void tlb_tag_array::print(FILE *fp) const {
     m_mshrs->print_stats(fp);
   }
 
-  // Print occupancy
-  unsigned valid_entries = 0;
-  for (unsigned i = 0; i < m_entries.size(); i++) {
-    if (m_entries[i].m_valid) valid_entries++;
+  if (m_name.find("L1D_TLB_") == 0) {
+    fprintf(fp, "========================================\n");
   }
-  fprintf(fp, "\nOccupancy:       %u / %u (%.2f%%)\n", valid_entries,
-          m_config.get_num_entries(),
-          (float)valid_entries / (float)m_config.get_num_entries() * 100.0f);
+
 }
 
 void tlb_tag_array::print_stats(FILE *fp) const {
   // Print detailed TLB statistics including MSHR stats
   print(fp);
+}
+
+void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
+  if (fp == NULL) return;
+
+  const bool use_forwarded_l2_counters =
+      m_name.find("L2_TLB_") != std::string::npos &&
+      m_name.find("SHARED") != std::string::npos;
+  const unsigned long long accesses =
+      use_forwarded_l2_counters ? m_forwarded_access_count : m_access_count;
+  const unsigned long long misses =
+      use_forwarded_l2_counters ? m_forwarded_miss_count : m_miss_count;
+  const unsigned long long hits = (accesses >= misses) ? (accesses - misses) : 0;
+
+  fprintf(fp, "\n--- TLB Deadlock Debug: %s ---\n", m_name.c_str());
+  fprintf(fp, "Accesses=%llu Hits=%llu Misses=%llu Stalls=%llu\n", accesses, hits,
+          misses, m_stall_count);
+  fprintf(fp, "L2_Hits=%llu PortStalls=%llu MSHRFailStalls=%llu\n", m_l2_hit_count,
+          m_port_stalls, m_mshr_fail_stalls);
+
+  if (m_page_walk_config.is_enabled()) {
+    fprintf(fp,
+            "PageWalk: pending_seq=%u active_walkers=%u queue_depth=%u/%u queue_full=%u\n",
+            m_page_walk_tracker.num_pending_walks(),
+            m_page_walk_tracker.get_num_active_walkers(),
+            m_page_walk_tracker.get_walk_queue_depth(),
+            m_page_walk_tracker.get_walk_queue_capacity(),
+            m_page_walk_tracker.is_parallel_walker_queue_full() ? 1 : 0);
+    fprintf(fp,
+            "PageWalk: initiated=%llu completed=%llu levels_requested=%llu queue_full_stalls=%llu\n",
+            m_page_walk_tracker.get_total_walks_initiated(),
+            m_page_walk_tracker.get_total_walks_completed(),
+            m_page_walk_tracker.get_total_walk_levels_requested(),
+            m_page_walk_tracker.get_queue_full_stalls());
+    fprintf(fp, "PageWalk: total_service_cycles=%llu total_queue_latency=%llu\n",
+            m_page_walk_tracker.get_total_walk_service_time(),
+            m_page_walk_tracker.m_total_queue_latency);
+    fprintf(fp, "PWC: hits=%llu misses=%llu\n", m_page_walk_tracker.get_pwc_hits(),
+            m_page_walk_tracker.get_pwc_misses());
+  }
+
+  if (m_bandwidth_mgmt && m_config.is_port_modeling_enabled()) {
+    fprintf(fp, "Ports: occupied=%u free=%u\n",
+            m_bandwidth_mgmt->get_occupied_ports(),
+            m_bandwidth_mgmt->get_free_ports());
+  }
+
+  if (m_mshrs) {
+    m_mshrs->print_stats(fp);
+  }
 }
 
 bool tlb_tag_array::is_full() const {

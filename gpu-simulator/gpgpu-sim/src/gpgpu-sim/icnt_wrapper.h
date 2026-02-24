@@ -65,5 +65,6 @@ enum network_mode { INTERSIM = 1, LOCAL_XBAR = 2, N_NETWORK_MODE };
 
 void icnt_wrapper_init();
 void icnt_reg_options(class OptionParser* opp);
+void icnt_display_config(FILE* fp);
 
 #endif

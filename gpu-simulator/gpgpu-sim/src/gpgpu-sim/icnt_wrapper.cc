@@ -160,6 +160,20 @@ void icnt_reg_options(class OptionParser* opp) {
                          &g_inct_config.grant_cycles, "grant_cycles", "1");
 }
 
+void icnt_display_config(FILE* fp) {
+  if (fp == NULL) return;
+
+  fprintf(fp, "Interconnect Config:\n");
+  fprintf(fp, "  -network_mode %u\n", g_network_mode);
+  fprintf(fp, "  -inter_config_file %s\n",
+          g_network_config_filename ? g_network_config_filename : "<unset>");
+  fprintf(fp, "  -icnt_in_buffer_limit %u\n", g_inct_config.in_buffer_limit);
+  fprintf(fp, "  -icnt_out_buffer_limit %u\n", g_inct_config.out_buffer_limit);
+  fprintf(fp, "  -icnt_subnets %u\n", g_inct_config.subnets);
+  fprintf(fp, "  -icnt_arbiter_algo %u\n", (unsigned)g_inct_config.arbiter_algo);
+  fprintf(fp, "  -icnt_grant_cycles %u\n", g_inct_config.grant_cycles);
+}
+
 void icnt_wrapper_init() {
   switch (g_network_mode) {
     case INTERSIM:

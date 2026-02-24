@@ -89,7 +89,6 @@ class gpgpu_sim_wrapper {
 #endif
 
 bool g_interactive_debugger_enabled = false;
-static const unsigned kDeadlockNoProgressThreshold = 4;
 
 tr1_hash_map<new_addr_type, unsigned> address_random_interleaving;
 
@@ -742,6 +741,9 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
       opp, "-gpgpu_deadlock_detect", OPT_BOOL, &gpu_deadlock_detect,
       "Stop the simulation at deadlock (1=on (default), 0=off)", "1");
   option_parser_register(
+      opp, "-gpgpu_deadlock_debug", OPT_BOOL, &gpu_deadlock_debug,
+      "Print extended deadlock debug dump before abort (1=on, 0=off)", "1");
+  option_parser_register(
       opp, "-gpgpu_ptx_instruction_classification", OPT_INT32,
       &(gpgpu_ctx->func_sim->gpgpu_ptx_instruction_classification),
       "if enabled will classify ptx instruction types per kernel (Max 255 "
@@ -1096,7 +1098,6 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   gpu_completed_cta = 0;
   m_total_cta_launched = 0;
   gpu_deadlock = false;
-  deadlock_consecutive_no_progress_checks = 0;
 
   gpu_stall_dramfull = 0;
   gpu_stall_icnt2sh = 0;
@@ -1290,7 +1291,6 @@ void gpgpu_sim::init() {
   gpu_sim_cycle = 0;
   gpu_sim_insn = 0;
   last_gpu_sim_insn = 0;
-  deadlock_consecutive_no_progress_checks = 0;
   m_total_cta_launched = 0;
   gpu_completed_cta = 0;
   partiton_reqs_in_parallel = 0;
@@ -1378,16 +1378,116 @@ void gpgpu_sim::print_stats(unsigned long long streamID) {
   }
 }
 
+static const char *safe_cfg_str(const char *s) {
+  return s ? s : "<unset>";
+}
+
+void gpgpu_sim::deadlock_debug_dump() const {
+  printf("\n================ DEADLOCK DEBUG DUMP ================\n");
+  printf("Progress:\n");
+  printf("  gpu_sim_cycle=%llu gpu_tot_sim_cycle=%llu\n",
+         (unsigned long long)gpu_sim_cycle,
+         (unsigned long long)gpu_tot_sim_cycle);
+  printf("  gpu_sim_insn=%llu last_gpu_sim_insn=%llu gpu_tot_sim_insn=%llu\n",
+         (unsigned long long)gpu_sim_insn,
+         (unsigned long long)last_gpu_sim_insn,
+         (unsigned long long)gpu_tot_sim_insn);
+  printf("  last_writeback_sid=%u last_writeback_cycle=%llu\n",
+         gpu_sim_insn_last_update_sid,
+         (unsigned long long)gpu_sim_insn_last_update);
+
+  printf("\nKey Config Snapshot:\n");
+  printf("  -gpgpu_deadlock_detect %u\n", m_config.gpu_deadlock_detect ? 1 : 0);
+  printf("  -gpgpu_deadlock_debug %u\n", m_config.gpu_deadlock_debug ? 1 : 0);
+  printf("  -gpgpu_cache:dl1 %s\n",
+         safe_cfg_str(m_shader_config->m_L1D_config.m_config_string));
+  printf("  -gpgpu_cache:dl2 %s\n",
+         safe_cfg_str(m_memory_config->m_L2_config.m_config_string));
+  printf("  -gpgpu_dtlb_config %s\n",
+         safe_cfg_str(m_shader_config->m_L1D_TLB_config.m_config_string));
+  printf("  -gpgpu_dtlb_2mb_config %s\n",
+         safe_cfg_str(m_shader_config->m_L1D_TLB_2MB_config.m_config_string));
+  printf("  -gpgpu_l2tlb_config %s\n",
+         safe_cfg_str(m_shader_config->m_L2_TLB_config.m_config_string));
+  printf("  -gpgpu_l2tlb_2mb_config %s\n",
+         safe_cfg_str(m_shader_config->m_L2_TLB_2MB_config.m_config_string));
+  printf("  -gpgpu_page_walk_config %s\n",
+         safe_cfg_str(m_shader_config->m_page_walk_config.m_config_string));
+  printf("  -gpgpu_dram_partition_queues %s\n",
+         safe_cfg_str(m_memory_config->gpgpu_L2_queue_config));
+  printf("  -gpgpu_frfcfs_dram_sched_queue_size %u\n",
+         m_memory_config->gpgpu_frfcfs_dram_sched_queue_size);
+  printf("  -gpgpu_dram_return_queue_size %u\n",
+         m_memory_config->gpgpu_dram_return_queue_size);
+  icnt_display_config(stdout);
+
+  unsigned busy_partitions = 0;
+  for (unsigned i = 0; i < m_memory_config->m_n_mem; i++) {
+    if (m_memory_partition_unit[i]->busy()) busy_partitions++;
+  }
+  printf("\nRuntime Snapshot:\n");
+  printf("  icnt_busy=%u busy_memory_partitions=%u/%u\n", icnt_busy() ? 1 : 0,
+         busy_partitions, m_memory_config->m_n_mem);
+
+  if (m_L2_TLB != NULL) {
+    m_L2_TLB->deadlock_debug_dump(stdout);
+  } else {
+    printf("\n--- TLB Deadlock Debug: L2_TLB_4KB_SHARED is disabled ---\n");
+  }
+
+  if (m_L2_TLB_2MB != NULL) {
+    m_L2_TLB_2MB->deadlock_debug_dump(stdout);
+  } else {
+    printf("\n--- TLB Deadlock Debug: L2_TLB_2MB_SHARED is disabled ---\n");
+  }
+
+  const unsigned total_shader_cores =
+      m_shader_config->n_simt_clusters * m_shader_config->n_simt_cores_per_cluster;
+  const unsigned kMaxCoreSummary = 16;
+  unsigned stalled_core_count = 0;
+  std::vector<unsigned> stalled_sids;
+  stalled_sids.reserve(kMaxCoreSummary);
+
+  for (unsigned sid = 0; sid < total_shader_cores; sid++) {
+    unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
+    if (m_cluster[cluster_id]->get_not_completed(sid) > 0) {
+      stalled_core_count++;
+      if (stalled_sids.size() < kMaxCoreSummary) stalled_sids.push_back(sid);
+    }
+  }
+
+  printf("\nCore Stall Summary (compact):\n");
+  printf("  last_writeback_sid=%u\n", gpu_sim_insn_last_update_sid);
+  printf("  stalled_cores=%u/%u\n", stalled_core_count, total_shader_cores);
+  if (!stalled_sids.empty()) {
+    printf("  stalled_sids(sample): ");
+    for (unsigned i = 0; i < stalled_sids.size(); ++i) {
+      unsigned sid = stalled_sids[i];
+      unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
+      unsigned not_completed = m_cluster[cluster_id]->get_not_completed(sid);
+      printf("%u(%u)%s", sid, not_completed,
+             (i + 1 < stalled_sids.size()) ? " " : "");
+    }
+    printf("\n");
+    if (stalled_sids.size() == kMaxCoreSummary &&
+        kMaxCoreSummary < total_shader_cores) {
+      printf("  ... truncated to first %u stalled cores\n", kMaxCoreSummary);
+    }
+  }
+  printf("  Full per-core pipeline dump skipped to keep deadlock logs concise.\n");
+
+  printf("=======================================================\n");
+}
+
 void gpgpu_sim::deadlock_check() {
   if (m_config.gpu_deadlock_detect && gpu_deadlock) {
     fflush(stdout);
     printf(
         "\n\nGPGPU-Sim uArch: ERROR ** deadlock detected: last writeback core "
-        "%u @ gpu_sim_cycle %u (+ gpu_tot_sim_cycle %llu) (%u cycles ago) "
-        "[%u consecutive no-progress checks]\n",
+        "%u @ gpu_sim_cycle %u (+ gpu_tot_sim_cycle %u) (%u cycles ago)\n",
         gpu_sim_insn_last_update_sid, (unsigned)gpu_sim_insn_last_update,
-        gpu_tot_sim_cycle, (unsigned)(gpu_sim_cycle - gpu_sim_insn_last_update),
-        deadlock_consecutive_no_progress_checks);
+        (unsigned)(gpu_tot_sim_cycle - gpu_sim_cycle),
+        (unsigned)(gpu_sim_cycle - gpu_sim_insn_last_update));
     unsigned num_cores = 0;
     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
       unsigned not_completed = m_cluster[i]->get_not_completed();
@@ -1416,7 +1516,9 @@ void gpgpu_sim::deadlock_check() {
       printf("GPGPU-Sim uArch DEADLOCK:  iterconnect contains traffic\n");
       icnt_display_state(stdout);
     }
-    // Dump per-core pipeline state to surface warp-level stall reasons.
+    if (m_config.gpu_deadlock_debug) {
+      deadlock_debug_dump();
+    }
     printf(
         "\nRe-run the simulator in gdb and use debug routines in .gdbinit to "
         "debug this\n");
@@ -1720,24 +1822,22 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   // Print TLB MSHR statistics
   printf("\n========= TLB MSHR Statistics =========\n");
 
+  // Print L1 TLB statistics from first core as representative sample
+  if (m_cluster[0] != NULL) {
+    printf("\n--- L1 TLB Sample (from core 0) ---\n");
+    m_cluster[0]->print_tlb_stats(stdout);
+  }
+
   // Print L2 TLB MSHR statistics (shared TLB)
   if (m_L2_TLB != NULL) {
-    printf("\n--- L2 TLB (Shared) ---\n");
     m_L2_TLB->print_stats(stdout);
   }
   if (m_L2_TLB_2MB != NULL) {
-    printf("\n--- L2 TLB 2MB (Shared) ---\n");
     m_L2_TLB_2MB->print_stats(stdout);
   }
 
   if (m_shader_stats) {
     m_shader_stats->print_translation_latency_breakdown(stdout);
-  }
-
-  // Print L1 TLB MSHR statistics from first core as representative sample
-  if (m_cluster[0] != NULL) {
-    printf("\n--- L1 TLB Sample (from core 0) ---\n");
-    m_cluster[0]->print_tlb_stats(stdout);
   }
   printf("========================================\n\n");
 
@@ -1825,6 +1925,7 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
       inst.space.get_type() == param_space_local) {
     unsigned page_size_bytes = get_translation_page_size_bytes();
     unsigned num_pages = inst.count_unique_pages(page_size_bytes);
+
 
     if (num_pages > 0) {
       unsigned bucket = 0;
@@ -2395,14 +2496,9 @@ void gpgpu_sim::cycle() {
     if (!(gpu_sim_cycle % 50000)) {
       // deadlock detection
       if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-        deadlock_consecutive_no_progress_checks++;
-        if (deadlock_consecutive_no_progress_checks >=
-            kDeadlockNoProgressThreshold) {
-          gpu_deadlock = true;
-        }
+        gpu_deadlock = true;
       } else {
         last_gpu_sim_insn = gpu_sim_insn;
-        deadlock_consecutive_no_progress_checks = 0;
       }
     }
     try_snap_shot(gpu_sim_cycle);
@@ -2593,14 +2689,9 @@ void sst_gpgpu_sim::SST_cycle() {
   if (!(gpu_sim_cycle % 20000)) {
     // deadlock detection
     if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-      deadlock_consecutive_no_progress_checks++;
-      if (deadlock_consecutive_no_progress_checks >=
-          kDeadlockNoProgressThreshold) {
-        gpu_deadlock = true;
-      }
+      gpu_deadlock = true;
     } else {
       last_gpu_sim_insn = gpu_sim_insn;
-      deadlock_consecutive_no_progress_checks = 0;
     }
   }
   try_snap_shot(gpu_sim_cycle);
