@@ -478,6 +478,10 @@ void page_walk_tracker::init(const page_walk_config &config) {
   m_total_walks_initiated = 0;
   m_total_walks_completed = 0;
   m_total_walk_levels_requested = 0;
+  m_page_faults_4kb = 0;
+  m_page_faults_2mb = 0;
+  m_resident_vpn_4kb.clear();
+  m_resident_vpn_2mb.clear();
 
   // Initialize new stats
   m_total_queue_latency = 0;
@@ -499,6 +503,12 @@ void page_walk_tracker::init(const page_walk_config &config) {
   }
 }
 
+void page_walk_tracker::set_page_fault_latencies(unsigned latency_4kb,
+                                                 unsigned latency_2mb) {
+  m_page_fault_latency_4kb = latency_4kb;
+  m_page_fault_latency_2mb = latency_2mb;
+}
+
 void page_walk_tracker::initiate_walk(new_addr_type vpn, mem_fetch *mf,
                                       unsigned long long start_cycle,
                                       unsigned latency) {
@@ -510,6 +520,8 @@ void page_walk_tracker::initiate_walk(new_addr_type vpn, mem_fetch *mf,
   pw.completion_cycle = start_cycle + latency;
   pw.waiting_requests.push_back(mf);
   pw.is_multilevel = false;  // Single-level walk
+  pw.page_fault_latency = 0;
+  pw.page_fault_complete_cycle = 0;
 
   m_pending_walks[vpn] = pw;
   m_total_walks_initiated++;
@@ -532,6 +544,8 @@ void page_walk_tracker::initiate_multilevel_walk(
   pw.waiting_requests.push_back(mf);
   pw.is_multilevel = true;
   pw.page_size = page_size;
+  pw.page_fault_latency = get_page_fault_latency(vpn, page_size);
+  pw.page_fault_complete_cycle = 0;
 
   // Initialize multi-level walk state
   // x86-64 page table walk depth depends on page size:
@@ -597,6 +611,7 @@ bool page_walk_tracker::initiate_parallel_walk(
   page_walk_request req;
   req.vpn = vpn;
   req.page_size = page_size;
+  req.page_fault_latency = get_page_fault_latency(vpn, page_size);
   req.mf = mf;
   req.enqueue_cycle = cycle;
   req.priority = 0;  // Default priority
@@ -682,6 +697,25 @@ new_addr_type page_walk_tracker::get_vpn_mask_for_level(unsigned level) const {
     default:
       return 0xFFFFFFFFFFFFFFFFULL;  // Full VPN
   }
+}
+
+unsigned page_walk_tracker::get_page_fault_latency(new_addr_type vpn,
+                                                   page_size_t page_size) {
+  if (page_size == PAGE_2MB) {
+    if (m_resident_vpn_2mb.insert(vpn).second) {
+      m_page_faults_2mb++;
+      return m_page_fault_latency_2mb;
+    }
+    return 0;
+  }
+  if (page_size == PAGE_4KB) {
+    if (m_resident_vpn_4kb.insert(vpn).second) {
+      m_page_faults_4kb++;
+      return m_page_fault_latency_4kb;
+    }
+    return 0;
+  }
+  return 0;
 }
 
 bool page_walk_tracker::pwc_lookup(new_addr_type vpn, unsigned level) {
@@ -852,6 +886,8 @@ std::list<new_addr_type> page_walk_tracker::cycle(
       walker.vpn = req.vpn;
       walker.page_size = req.page_size;
       walker.total_levels = req.total_levels;
+      walker.page_fault_latency = req.page_fault_latency;
+      walker.page_fault_complete_cycle = 0;
       walker.current_level = 0;
       walker.mf = req.mf;
       walker.active = true;
@@ -877,6 +913,19 @@ std::list<new_addr_type> page_walk_tracker::cycle(
       }
 
       active_walkers++;
+
+      // If page walk is done, model explicit page-fault service delay.
+      if (walker.page_fault_complete_cycle > 0) {
+        if (current_cycle >= walker.page_fault_complete_cycle) {
+          completed_vpns.push_back(walker.vpn);
+          walker.active = false;
+          m_parallel_walks_completed++;
+          m_total_walks_completed++;
+          m_total_walk_service_time += (current_cycle - walker.start_cycle);
+        }
+        continue;
+      }
+
       unsigned current_level = walker.current_level;
 
       // Check if current level needs port reservation
@@ -936,19 +985,20 @@ std::list<new_addr_type> page_walk_tracker::cycle(
         walker.current_level++;
 
         if (walker.current_level >= walker.total_levels) {
-          // Walk completed
-          completed_vpns.push_back(walker.vpn);
-
-          // Note: Parallel walkers manage their own state and should NOT
-          // add to m_pending_walks (that's for sequential walkers only).
-          // This prevents duplicate VPN entries in completed_vpns list.
-
-          // Mark walker as idle
-          walker.active = false;
-          m_parallel_walks_completed++;
-          m_total_walks_completed++;
-          
-          m_total_walk_service_time += (current_cycle - walker.start_cycle);
+          // PT walk completed; optionally delay completion to model page fault.
+          if (walker.page_fault_latency > 0) {
+            walker.page_fault_complete_cycle =
+                current_cycle + walker.page_fault_latency;
+          } else {
+            completed_vpns.push_back(walker.vpn);
+            // Note: Parallel walkers manage their own state and should NOT
+            // add to m_pending_walks (that's for sequential walkers only).
+            // This prevents duplicate VPN entries in completed_vpns list.
+            walker.active = false;
+            m_parallel_walks_completed++;
+            m_total_walks_completed++;
+            m_total_walk_service_time += (current_cycle - walker.start_cycle);
+          }
         }
       }
     }
@@ -971,6 +1021,18 @@ std::list<new_addr_type> page_walk_tracker::cycle(
   // Sequential walker processing (legacy/fallback)
   for (auto it = m_pending_walks.begin(); it != m_pending_walks.end();) {
     pending_walk &pw = it->second;
+
+    // PT walk already finished; waiting for modeled page-fault completion.
+    if (pw.page_fault_complete_cycle > 0) {
+      if (pw.page_fault_complete_cycle <= current_cycle) {
+        completed_vpns.push_back(pw.vpn);
+        m_total_walks_completed++;
+        it = m_pending_walks.erase(it);
+      } else {
+        ++it;
+      }
+      continue;
+    }
 
     if (pw.is_multilevel) {
       // Multi-level page walk processing
@@ -1007,16 +1069,19 @@ std::list<new_addr_type> page_walk_tracker::cycle(
 
           ++it;
         } else {
-          // All levels completed - page walk done
-          completed_vpns.push_back(pw.vpn);
-          m_total_walks_completed++;
-
           // Fill PWC for final level
           if (m_pwc_enabled && pw.current_level < 4) {
             pwc_fill(pw.vpn, pw.current_level, 0, current_cycle);
           }
-
-          it = m_pending_walks.erase(it);
+          if (pw.page_fault_latency > 0) {
+            pw.page_fault_complete_cycle =
+                current_cycle + pw.page_fault_latency;
+            ++it;
+          } else {
+            completed_vpns.push_back(pw.vpn);
+            m_total_walks_completed++;
+            it = m_pending_walks.erase(it);
+          }
         }
       } else {
         ++it;
@@ -1167,6 +1232,8 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_last_total_mshr_fail_stalls = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
+  m_page_fault_latency_4kb = 0;
+  m_page_fault_latency_2mb = 0;
 
   // Print initialization message
   if (m_config.is_fully_associative()) {
@@ -1187,7 +1254,29 @@ void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
   // Initialize page walk tracker if multi-level is enabled
   if (m_page_walk_config.is_enabled()) {
     m_page_walk_tracker.init(m_page_walk_config);
+    m_page_walk_tracker.set_page_fault_latencies(m_page_fault_latency_4kb,
+                                                 m_page_fault_latency_2mb);
   }
+}
+
+void tlb_tag_array::set_page_fault_latencies(unsigned latency_4kb,
+                                             unsigned latency_2mb) {
+  m_page_fault_latency_4kb = latency_4kb;
+  m_page_fault_latency_2mb = latency_2mb;
+  if (m_page_walk_config.is_enabled()) {
+    m_page_walk_tracker.set_page_fault_latencies(m_page_fault_latency_4kb,
+                                                 m_page_fault_latency_2mb);
+  }
+}
+
+unsigned tlb_tag_array::get_page_fault_latency_cycles() const {
+  if (m_config.get_page_size_type() == PAGE_2MB) {
+    return m_page_fault_latency_2mb;
+  }
+  if (m_config.get_page_size_type() == PAGE_4KB) {
+    return m_page_fault_latency_4kb;
+  }
+  return 0;
 }
 
 tlb_tag_array::~tlb_tag_array() {
@@ -1437,7 +1526,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       } else {
         // Legacy single-level walk
         m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
-                                           m_config.get_miss_penalty());
+                                          m_config.get_miss_penalty());
         if (is_shared_l2) {
           m_forwarded_miss_count++;
           unsigned set_idx = get_set_index(vpn);
@@ -1508,7 +1597,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     } else {
       // Legacy single-level walk
       m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
-                                         m_config.get_miss_penalty());
+                                        m_config.get_miss_penalty());
     }
 
     update_stats(false, true, false, count_unique_l1_access);
@@ -1786,9 +1875,8 @@ void tlb_tag_array::print(FILE *fp) const {
               l2_hit_rate, l2_hit_rate * 100.0f);
     }
 
-    if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
-      unsigned long long total_thread_mem_insts =
-          m_stats->get_total_thread_mem_insts();
+    if (m_stats && use_forwarded_l2_counters) {
+      unsigned long long total_thread_mem_insts =  m_stats->get_total_thread_mem_insts();
       if (total_thread_mem_insts > 0) {
         double mpki_mem_inst =
             (double)misses_to_print / (double)total_thread_mem_insts * 1000.0;
@@ -1796,19 +1884,19 @@ void tlb_tag_array::print(FILE *fp) const {
         fprintf(fp, "L2_TLB_MPKI_MemInst_Denom: %llu\n",
                 total_thread_mem_insts);
       }
-      unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
-      if (total_thread_insts > 0) {
-        double mpki =
-            (double)misses_to_print / (double)total_thread_insts * 1000.0;
-        fprintf(fp, "MPKI:            %.4f\n", mpki);
-        fprintf(fp, "MPKI_Denom_Thread_Insts: %llu\n", total_thread_insts);
-      }
+    
       unsigned long long total_gpu_insn = m_stats->get_gpu_tot_sim_insn();
       if (total_gpu_insn > 0) {
-        double mpki_gpu =
-            (double)misses_to_print / (double)total_gpu_insn * 1000.0;
-        fprintf(fp, "MPKI_GpuTotSimInsn: %.4f\n", mpki_gpu);
+        double mpki_gpu =  (double)misses_to_print / (double)total_gpu_insn * 1000.0;
+        fprintf(fp, "MPKI: %.4f\n", mpki_gpu);
         fprintf(fp, "MPKI_Denom_GpuTotSimInsn: %llu\n", total_gpu_insn);
+      }
+
+      unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
+      if (total_thread_insts > 0) {
+        double mpki = (double)misses_to_print / (double)total_thread_insts * 1000.0;
+        fprintf(fp, "MPKI_thread_insts: %.4f\n", mpki);
+        fprintf(fp, "MPKI_Denom_thread_Insts: %llu\n", total_thread_insts);
       }
     }
   }
@@ -1903,6 +1991,8 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\nPage Walk Totals:\n");
     fprintf(fp, "  Walks Initiated: %llu\n", total_walks_initiated);
     fprintf(fp, "  Walks Completed: %llu\n", total_walks_completed);
+    fprintf(fp, "  Page Faults: %llu\n",
+            m_page_walk_tracker.get_total_page_faults());
     if (total_walks_initiated > 0) {
       double avg_levels_per_tlb_miss =
           (double)total_walk_levels_requested / (double)total_walks_initiated;
@@ -2153,6 +2243,16 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
   if (m_mshrs) {
     m_mshrs->print_stats(fp);
   }
+}
+
+bool tlb_tag_array::has_inflight_translation() const {
+  if (m_page_walk_config.is_enabled()) {
+    if (m_page_walk_tracker.num_pending_walks() > 0) return true;
+    if (m_page_walk_tracker.get_num_active_walkers() > 0) return true;
+    if (m_page_walk_tracker.get_walk_queue_depth() > 0) return true;
+  }
+  if (m_mshrs && m_mshrs->get_num_entries() > 0) return true;
+  return false;
 }
 
 bool tlb_tag_array::is_full() const {

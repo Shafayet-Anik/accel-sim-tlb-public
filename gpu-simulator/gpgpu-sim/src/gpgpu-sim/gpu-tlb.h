@@ -31,6 +31,7 @@
 #include <string>
 #include <list>
 #include <map>
+#include <unordered_set>
 #include <vector>
 #include "../abstract_hardware_model.h"
 #include "mem_fetch.h"
@@ -253,6 +254,7 @@ struct page_walk_request {
     vpn = 0;
     page_size = PAGE_4KB;
     total_levels = 4;
+    page_fault_latency = 0;
     mf = NULL;
     enqueue_cycle = 0;
     priority = 0;
@@ -261,6 +263,7 @@ struct page_walk_request {
   new_addr_type vpn;               // Virtual Page Number being walked
   page_size_t page_size;           // Page size (determines walk depth)
   unsigned total_levels;           // Total levels to walk (4 for 4KB, 3 for 2MB)
+  unsigned page_fault_latency;     // Extra latency after PT walk completion
   mem_fetch *mf;                   // Associated memory fetch
   unsigned long long enqueue_cycle; // Cycle when enqueued
   unsigned priority;               // Priority for scheduling (higher = more urgent)
@@ -358,10 +361,15 @@ class page_walk_tracker {
     m_total_walks_initiated = 0;
     m_total_walks_completed = 0;
     m_total_walk_levels_requested = 0;
+    m_page_fault_latency_4kb = 0;
+    m_page_fault_latency_2mb = 0;
+    m_page_faults_4kb = 0;
+    m_page_faults_2mb = 0;
   }
 
   // Initialize with page walk configuration
   void init(const page_walk_config &config);
+  void set_page_fault_latencies(unsigned latency_4kb, unsigned latency_2mb);
 
   // Check if a page walk is pending for this VPN
   bool is_walk_pending(new_addr_type vpn) const {
@@ -412,6 +420,11 @@ class page_walk_tracker {
   unsigned long long get_total_walk_levels_requested() const {
     return m_total_walk_levels_requested;
   }
+  unsigned long long get_total_page_faults() const {
+    return m_page_faults_4kb + m_page_faults_2mb;
+  }
+  unsigned long long get_page_faults_4kb() const { return m_page_faults_4kb; }
+  unsigned long long get_page_faults_2mb() const { return m_page_faults_2mb; }
 
   // Statistics for queueing analysis
   unsigned long long m_total_queue_latency;
@@ -463,6 +476,8 @@ class page_walk_tracker {
     unsigned total_levels;       // Total levels to walk (4 for 4KB, 3 for 2MB)
     unsigned levels_remaining;   // Levels left to access
     unsigned level_latency[4];   // Latency for each level
+    unsigned page_fault_latency; // Extra latency after walk completion
+    unsigned long long page_fault_complete_cycle; // 0 means no fault stage pending
   };
 
   // Parallel page walk state - tracks concurrent walks
@@ -472,6 +487,8 @@ class page_walk_tracker {
       page_size = PAGE_4KB;
       total_levels = 4;
       current_level = 0;
+      page_fault_latency = 0;
+      page_fault_complete_cycle = 0;
       walker_id = 0;
       mf = NULL;
       active = false;
@@ -487,6 +504,8 @@ class page_walk_tracker {
     page_size_t page_size;
     unsigned total_levels;
     unsigned current_level;           // Current level being processed
+    unsigned page_fault_latency;      // Extra latency after walk completion
+    unsigned long long page_fault_complete_cycle; // 0 means no fault stage pending
     unsigned walker_id;               // Which walker is processing this
     mem_fetch *mf;                    // Associated memory fetch
     bool active;                      // Is this walker slot active?
@@ -544,6 +563,13 @@ class page_walk_tracker {
 
   // Helper method to get VPN mask for level-specific PWC lookups
   new_addr_type get_vpn_mask_for_level(unsigned level) const;
+  unsigned get_page_fault_latency(new_addr_type vpn, page_size_t page_size);
+  unsigned m_page_fault_latency_4kb;
+  unsigned m_page_fault_latency_2mb;
+  unsigned long long m_page_faults_4kb;
+  unsigned long long m_page_faults_2mb;
+  std::unordered_set<new_addr_type> m_resident_vpn_4kb;
+  std::unordered_set<new_addr_type> m_resident_vpn_2mb;
 };
 
 // MSHR (Miss Status Holding Register) table for TLB
@@ -636,6 +662,7 @@ class tlb_tag_array {
 
   // Set page walk configuration
   void set_page_walk_config(const page_walk_config &pw_config);
+  void set_page_fault_latencies(unsigned latency_4kb, unsigned latency_2mb);
 
   // Main access interface
   enum tlb_request_status access(new_addr_type vaddr, mem_fetch *mf,
@@ -668,6 +695,7 @@ class tlb_tag_array {
 
   // Compact state dump used by GPU deadlock diagnostics.
   void deadlock_debug_dump(FILE *fp) const;
+  bool has_inflight_translation() const;
 
   // Get VPN from virtual address (using bit shift for efficiency)
   new_addr_type get_vpn(new_addr_type vaddr) const {
@@ -723,12 +751,15 @@ class tlb_tag_array {
     // Future: can implement more sophisticated translation
     return vpn;
   }
+  unsigned get_page_fault_latency_cycles() const;
 
   // Configuration
   std::string m_name;
   tlb_config m_config;
   page_walk_config m_page_walk_config;
   unsigned m_core_id;
+  unsigned m_page_fault_latency_4kb;
+  unsigned m_page_fault_latency_2mb;
 
   // TLB entries (fully associative)
   std::vector<tlb_entry> m_entries;

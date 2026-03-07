@@ -425,6 +425,14 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "Page walk config for multi-level page tables "
                          " {<num_levels>:<L0_lat>:<L1_lat>:<L2_lat>:<L3_lat>:<pwc_en>:<pwc_size> | none}",
                          "none");
+  option_parser_register(opp, "-gpgpu_page_fault_latency_4kb", OPT_UINT32,
+                         &m_page_fault_latency_4kb,
+                         "Additional page fault latency in cycles for 4KB pages",
+                         "0");
+  option_parser_register(opp, "-gpgpu_page_fault_latency_2mb", OPT_UINT32,
+                         &m_page_fault_latency_2mb,
+                         "Additional page fault latency in cycles for 2MB pages",
+                         "0");
 
   option_parser_register(opp, "-gpgpu_perfect_mem", OPT_BOOL,
                          &gpgpu_perfect_mem,
@@ -1003,6 +1011,8 @@ void exec_gpgpu_sim::createSIMTCluster() {
                                  m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
     m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
+                                       m_shader_config->m_page_fault_latency_2mb);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1014,6 +1024,9 @@ void exec_gpgpu_sim::createSIMTCluster() {
                                      m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
     m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB_2MB->set_page_fault_latencies(
+        m_shader_config->m_page_fault_latency_4kb,
+        m_shader_config->m_page_fault_latency_2mb);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1039,6 +1052,8 @@ void sst_gpgpu_sim::createSIMTCluster() {
                                  m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
     m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
+                                       m_shader_config->m_page_fault_latency_2mb);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1050,6 +1065,9 @@ void sst_gpgpu_sim::createSIMTCluster() {
                                      m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
     m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB_2MB->set_page_fault_latencies(
+        m_shader_config->m_page_fault_latency_4kb,
+        m_shader_config->m_page_fault_latency_2mb);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1413,6 +1431,10 @@ void gpgpu_sim::deadlock_debug_dump() const {
          safe_cfg_str(m_shader_config->m_L2_TLB_2MB_config.m_config_string));
   printf("  -gpgpu_page_walk_config %s\n",
          safe_cfg_str(m_shader_config->m_page_walk_config.m_config_string));
+  printf("  -gpgpu_page_fault_latency_4kb %u\n",
+         m_shader_config->m_page_fault_latency_4kb);
+  printf("  -gpgpu_page_fault_latency_2mb %u\n",
+         m_shader_config->m_page_fault_latency_2mb);
   printf("  -gpgpu_dram_partition_queues %s\n",
          safe_cfg_str(m_memory_config->gpgpu_L2_queue_config));
   printf("  -gpgpu_frfcfs_dram_sched_queue_size %u\n",
@@ -2264,6 +2286,9 @@ void gpgpu_sim::cycle() {
     if (m_L2_TLB != NULL) {
       m_L2_TLB->cycle(gpu_sim_cycle + gpu_tot_sim_cycle);
     }
+    if (m_L2_TLB_2MB != NULL) {
+      m_L2_TLB_2MB->cycle(gpu_sim_cycle + gpu_tot_sim_cycle);
+    }
 
     // shader core loading (pop from ICNT into core) follows CORE clock
     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
@@ -2496,7 +2521,19 @@ void gpgpu_sim::cycle() {
     if (!(gpu_sim_cycle % 50000)) {
       // deadlock detection
       if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-        gpu_deadlock = true;
+        bool inflight_translation = false;
+        if (m_L2_TLB && m_L2_TLB->has_inflight_translation()) {
+          inflight_translation = true;
+        }
+        if (m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation()) {
+          inflight_translation = true;
+        }
+        if (!inflight_translation) {
+          gpu_deadlock = true;
+        } else {
+          // TLB/PTW/PF pipeline is still making progress; defer deadlock trigger.
+          last_gpu_sim_insn = gpu_sim_insn;
+        }
       } else {
         last_gpu_sim_insn = gpu_sim_insn;
       }
@@ -2689,7 +2726,18 @@ void sst_gpgpu_sim::SST_cycle() {
   if (!(gpu_sim_cycle % 20000)) {
     // deadlock detection
     if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-      gpu_deadlock = true;
+      bool inflight_translation = false;
+      if (m_L2_TLB && m_L2_TLB->has_inflight_translation()) {
+        inflight_translation = true;
+      }
+      if (m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation()) {
+        inflight_translation = true;
+      }
+      if (!inflight_translation) {
+        gpu_deadlock = true;
+      } else {
+        last_gpu_sim_insn = gpu_sim_insn;
+      }
     } else {
       last_gpu_sim_insn = gpu_sim_insn;
     }
