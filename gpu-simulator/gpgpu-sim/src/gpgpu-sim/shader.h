@@ -1530,6 +1530,8 @@ class shader_core_config : public core_config {
   shader_core_config(gpgpu_context *ctx) : core_config(ctx) {
     pipeline_widths_string = NULL;
     gpgpu_ctx = ctx;
+    m_page_fault_latency_4kb = 0;
+    m_page_fault_latency_2mb = 0;
   }
 
   void init() {
@@ -1673,6 +1675,8 @@ class shader_core_config : public core_config {
   mutable tlb_config m_L2_TLB_config;        // L2 TLB for 4KB pages
   mutable tlb_config m_L2_TLB_2MB_config;    // L2 TLB for 2MB huge pages
   mutable page_walk_config m_page_walk_config;
+  unsigned m_page_fault_latency_4kb;         // Extra PF latency for 4KB pages
+  unsigned m_page_fault_latency_2mb;         // Extra PF latency for 2MB pages
 
   bool gpgpu_dwf_reg_bankconflict;
 

@@ -2998,6 +2998,8 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB->set_page_walk_config(m_config->m_page_walk_config);
     }
+    m_L1D_TLB->set_page_fault_latencies(m_config->m_page_fault_latency_4kb,
+                                        m_config->m_page_fault_latency_2mb);
   } else {
     m_L1D_TLB = NULL;
   }
@@ -3012,6 +3014,8 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB_2MB->set_page_walk_config(m_config->m_page_walk_config);
     }
+    m_L1D_TLB_2MB->set_page_fault_latencies(m_config->m_page_fault_latency_4kb,
+                                            m_config->m_page_fault_latency_2mb);
   } else {
     m_L1D_TLB_2MB = NULL;
   }
