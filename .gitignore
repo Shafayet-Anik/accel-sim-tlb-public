@@ -30,3 +30,6 @@ _app_cuda_version_*
 *.ptx
 *.sass
 *.cubin
+
+l1_tlb_trace/
+mem_req_trace/

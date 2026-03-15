@@ -237,7 +237,11 @@ class shd_warp_t {
     }
   }
   const warp_inst_t *ibuffer_next_inst() { return m_ibuffer[m_next].m_inst; }
+  const warp_inst_t *ibuffer_next_inst() const {
+    return m_ibuffer[m_next].m_inst;
+  }
   bool ibuffer_next_valid() { return m_ibuffer[m_next].m_valid; }
+  bool ibuffer_next_valid() const { return m_ibuffer[m_next].m_valid; }
   void ibuffer_free() {
     m_ibuffer[m_next].m_inst = NULL;
     m_ibuffer[m_next].m_valid = false;
@@ -2314,6 +2318,7 @@ class shader_core_ctx : public core_t {
   // debug:
   void display_simt_state(FILE *fout, int mask) const;
   void display_pipeline(FILE *fout, int print_mem, int mask3bit) const;
+  void print_warp_stall_reasons(FILE *fout, unsigned max_warps) const;
 
   void incload_stat() { m_stats->m_num_loadqueued_insn[m_sid]++; }
   void incstore_stat() { m_stats->m_num_storequeued_insn[m_sid]++; }
@@ -2826,6 +2831,9 @@ class simt_core_cluster {
   void print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                          unsigned &dl1_misses) const;
   void print_tlb_stats(FILE *fp) const;
+  bool print_tlb_stats_for_sid(FILE *fp, unsigned sid) const;
+  bool print_warp_stall_reasons_for_sid(FILE *fp, unsigned sid,
+                                        unsigned max_warps) const;
 
   void get_cache_stats(cache_stats &cs) const;
   void get_L1I_sub_stats(struct cache_sub_stats &css) const;

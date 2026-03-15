@@ -69,6 +69,10 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   m_tlb_request_cycle = 0;
   m_l1_tlb_accounted = false;
   m_l2_tlb_accounted = false;
+  m_l1_tlb_trace_emitted = false;
+  m_mem_req_trace_emitted = false;
+  m_l1_tlb_first_classification_set = false;
+  m_l1_tlb_first_is_miss = false;
   m_status = MEM_FETCH_INITIALIZED;
   m_status_change = cycle;
   m_mem_config = config;

@@ -1172,10 +1172,23 @@ void shader_core_ctx::fetch() {
         unsigned warp_id =
             (m_last_warp_fetched + 1 + i) % m_config->max_warps_per_shader;
 
+        const bool no_pending_writes = !m_scoreboard->pendingWrites(warp_id);
+
+        // Guarded cleanup for stranded decode entries: if a warp is
+        // functionally complete and only ibuffer entries keep inst_in_pipeline
+        // non-zero, flush ibuffer so hardware_done can be reached.
+        if (!m_warp[warp_id]->done_exit() && m_warp[warp_id]->functional_done() &&
+            m_warp[warp_id]->stores_done() && no_pending_writes) {
+          unsigned in_buf = m_warp[warp_id]->num_inst_in_buffer();
+          unsigned in_pipe = m_warp[warp_id]->num_inst_in_pipeline();
+          if (in_buf > 0 && in_pipe == in_buf) {
+            m_warp[warp_id]->ibuffer_flush();
+          }
+        }
+
         // this code checks if this warp has finished executing and can be
         // reclaimed
-        if (m_warp[warp_id]->hardware_done() &&
-            !m_scoreboard->pendingWrites(warp_id) &&
+        if (m_warp[warp_id]->hardware_done() && no_pending_writes &&
             !m_warp[warp_id]->done_exit()) {
           bool did_exit = false;
           for (unsigned t = 0; t < m_config->warp_size; t++) {
@@ -2096,7 +2109,6 @@ void ldst_unit::print_tlb_stats(FILE *fp) {
     m_L1D_TLB->print_stats(fp);
   }
   if (m_L1D_TLB_2MB) {
-    fprintf(fp, "\n--- L1 Data TLB (2MB pages) ---\n");
     m_L1D_TLB_2MB->print_stats(fp);
   }
 }
@@ -3889,6 +3901,117 @@ void shader_core_ctx::display_pipeline(FILE *fout, int print_mem,
   }
 }
 
+void shader_core_ctx::print_warp_stall_reasons(FILE *fout,
+                                               unsigned max_warps) const {
+  const unsigned total_warps = m_config->max_warps_per_shader;
+  const unsigned warp_limit = (max_warps < total_warps) ? max_warps : total_warps;
+
+  fprintf(fout,
+          "  Core %u warp stall reasons (showing up to %u warps, total=%u):\n",
+          m_sid, warp_limit, total_warps);
+
+  unsigned active_warps = 0;
+  unsigned done_exit_warps = 0;
+  unsigned reason_barrier = 0;
+  unsigned reason_membar = 0;
+  unsigned reason_atomic = 0;
+  unsigned reason_ldgsts = 0;
+  unsigned reason_imiss = 0;
+  unsigned reason_functional_done = 0;
+  unsigned reason_ibuffer_empty = 0;
+  unsigned reason_scoreboard_raw = 0;
+  unsigned reason_pending_writes = 0;
+  unsigned reason_other = 0;
+
+  unsigned printed = 0;
+  for (unsigned wid = 0; wid < total_warps; ++wid) {
+    const shd_warp_t *w = m_warp[wid];
+    if (w->done_exit()) {
+      done_exit_warps++;
+      continue;
+    }
+
+    active_warps++;
+
+    const bool functional_done = w->functional_done();
+    const bool barrier_wait = warp_waiting_at_barrier(wid);
+    const bool pending_writes = m_scoreboard->pendingWrites(wid);
+    const bool membar_pending_writes = w->get_membar() && pending_writes;
+    const bool atomic_wait = (w->get_n_atomic() > 0);
+    const bool ldgsts_wait = w->m_waiting_ldgsts;
+    const bool imiss_pending = w->imiss_pending();
+    const bool ibuf_empty = w->ibuffer_empty();
+
+    bool scoreboard_raw = false;
+    if (!ibuf_empty && w->ibuffer_next_valid()) {
+      const warp_inst_t *next_inst = w->ibuffer_next_inst();
+      if (next_inst != NULL) {
+        scoreboard_raw = m_scoreboard->checkCollision(wid, next_inst);
+      }
+    }
+
+    const char *reason = "eligible_or_fu_blocked";
+    if (functional_done) {
+      reason = "functional_done";
+      reason_functional_done++;
+    } else if (barrier_wait) {
+      reason = "barrier";
+      reason_barrier++;
+    } else if (membar_pending_writes) {
+      reason = "membar_pending_writes";
+      reason_membar++;
+    } else if (atomic_wait) {
+      reason = "atomic_pending";
+      reason_atomic++;
+    } else if (ldgsts_wait) {
+      reason = "ldgsts_wait";
+      reason_ldgsts++;
+    } else if (imiss_pending) {
+      reason = "imiss_pending";
+      reason_imiss++;
+    } else if (ibuf_empty) {
+      reason = "ibuffer_empty";
+      reason_ibuffer_empty++;
+    } else if (scoreboard_raw) {
+      reason = "scoreboard_raw";
+      reason_scoreboard_raw++;
+    } else if (pending_writes) {
+      reason = "pending_writes";
+      reason_pending_writes++;
+    } else {
+      reason_other++;
+    }
+
+    if (printed < warp_limit) {
+      unsigned sched_id = 0;
+      if (m_config->gpgpu_num_sched_per_core > 0) {
+        sched_id = wid % m_config->gpgpu_num_sched_per_core;
+      }
+      fprintf(fout,
+              "    w%02u sch%u reason=%s done=%u stores_done=%u "
+              "inst_pipe=%u ibuf_empty=%u pendW=%u bar=%u membar=%u "
+              "atomic=%u ldgsts=%u imiss=%u\n",
+              wid, sched_id, reason, functional_done ? 1 : 0,
+              w->stores_done() ? 1 : 0, w->inst_in_pipeline() ? 1 : 0,
+              ibuf_empty ? 1 : 0, pending_writes ? 1 : 0,
+              barrier_wait ? 1 : 0, w->get_membar() ? 1 : 0,
+              atomic_wait ? 1 : 0, ldgsts_wait ? 1 : 0,
+              imiss_pending ? 1 : 0);
+      printed++;
+    }
+  }
+
+  fprintf(fout,
+          "    summary: active=%u done_exit=%u barrier=%u membar=%u "
+          "atomic=%u ldgsts=%u imiss=%u functional_done=%u "
+          "ibuffer_empty=%u scoreboard_raw=%u pending_writes=%u "
+          "eligible_or_fu_blocked=%u\n",
+          active_warps, done_exit_warps, reason_barrier, reason_membar,
+          reason_atomic, reason_ldgsts, reason_imiss, reason_functional_done,
+          reason_ibuffer_empty, reason_scoreboard_raw, reason_pending_writes,
+          reason_other);
+}
+
 unsigned int shader_core_config::max_cta(const kernel_info_t &k) const {
   unsigned threads_per_cta = k.threads_per_cta();
   const class function_info *kernel = k.entry();
@@ -5279,6 +5402,29 @@ void simt_core_cluster::print_tlb_stats(FILE *fp) const {
   if (m_config->n_simt_cores_per_cluster > 0 && m_core[0] != NULL) {
     m_core[0]->print_tlb_stats(fp);
   }
+}
+
+bool simt_core_cluster::print_tlb_stats_for_sid(FILE *fp, unsigned sid) const {
+  if (m_config->sid_to_cluster(sid) != m_cluster_id) return false;
+
+  unsigned cid = m_config->sid_to_cid(sid);
+  if (cid >= m_config->n_simt_cores_per_cluster || m_core[cid] == NULL)
+    return false;
+
+  m_core[cid]->print_tlb_stats(fp);
+  return true;
+}
+
+bool simt_core_cluster::print_warp_stall_reasons_for_sid(
+    FILE *fp, unsigned sid, unsigned max_warps) const {
+  if (m_config->sid_to_cluster(sid) != m_cluster_id) return false;
+
+  unsigned cid = m_config->sid_to_cid(sid);
+  if (cid >= m_config->n_simt_cores_per_cluster || m_core[cid] == NULL)
+    return false;
+
+  m_core[cid]->print_warp_stall_reasons(fp, max_warps);
+  return true;
 }
 
 void simt_core_cluster::get_icnt_stats(long &n_simt_to_mem,
