@@ -750,6 +750,83 @@ Occupancy: 128 / 128 (100.00%)
 ===========================================================
 ```
 
+#### Per-Access L1 TLB Trace (VA/PA + Instruction + Cycle)
+
+You can generate a separate per-access L1 TLB trace file for each core by setting an environment variable before running `accel-sim.out`:
+
+```bash
+export ACCELSIM_L1_TLB_TRACE_FILE=/path/to/output/l1_tlb_trace
+```
+
+Optional direct compression (writes `.csv.gz`):
+
+```bash
+export ACCELSIM_L1_TLB_TRACE_GZIP=1
+```
+
+When enabled, each L1 TLB instance writes:
+
+- `/path/to/output/l1_tlb_trace.L1D_TLB_4KB_<core>.csv`
+- `/path/to/output/l1_tlb_trace.L1D_TLB_2MB_<core>.csv` (if 2MB L1 TLB is configured)
+- With gzip enabled: same names with `.csv.gz`
+
+- If you prefer post-run compression instead of direct `.gz` output:
+  `gzip -f /path/to/output/l1_tlb_trace.L1D_TLB_*.csv`
+- To decompress a `.csv.gz` file while keeping the original `.gz`:
+  `gzip -dk /accel-sim/mem_req_trace/file.csv.gz`
+
+CSV columns:
+
+```text
+cycle,core,tlb,request_uid,warp_id,inst_uid,pc,status,state,vpn,vaddr,pfn,paddr,is_load,is_store
+```
+
+Notes:
+
+- `vaddr` is always recorded.
+- `vpn` is virtual page number (`vaddr >> page_offset_bits`).
+- `status` is the classification outcome (`TLB_HIT` or `TLB_MISS`).
+- `state` is the runtime state (`TLB_READY`, `TLB_MISS_PENDING`, `TLB_PORT_BUSY`, etc.).
+- `pfn` is recorded when `status` is `TLB_HIT`; otherwise it is `-`.
+- `paddr` is recorded when `status` is `TLB_HIT`; otherwise it is `-`.
+- The trace emits one line per memory request (per `mem_fetch`) to avoid retry spam across cycles.
+
+#### App-Level Memory Request Trace (Hardware-Agnostic)
+
+If you want an application-perspective memory trace (no hit/miss/state), enable:
+
+```bash
+export ACCELSIM_MEM_REQ_TRACE_FILE=/path/to/output/mem_req_trace
+```
+
+Optional direct compression (writes `.csv.gz`):
+
+```bash
+export ACCELSIM_MEM_REQ_TRACE_GZIP=1
+```
+
+When enabled, each L1 TLB instance writes:
+
+- `/path/to/output/mem_req_trace.mem_req.L1D_TLB_4KB_<core>.csv`
+- `/path/to/output/mem_req_trace.mem_req.L1D_TLB_2MB_<core>.csv` (if 2MB L1 TLB is configured)
+- With gzip enabled: same names with `.csv.gz`
+
+CSV columns:
+
+```text
+cycle,core,request_uid,warp_id,inst_uid,pc,vpn,vaddr,pfn,paddr,is_load,is_store
+```
+
+Notes:
+
+- No hit/miss/pending fields are emitted.
+- The trace emits once per memory request (`mem_fetch`) and skips retry inflation.
+- `vpn` is virtual page number (`vaddr >> page_offset_bits`).
+- `pfn` is the physical frame number when translation is already available; otherwise `-`.
+- `paddr` is the translated physical address (`pfn + page offset`) when available; otherwise `-`.
+- To decompress a `.csv.gz` file while keeping the original `.gz`:
+  `gzip -dk /accel-sim/mem_req_trace/file.csv.gz`
+
 **Statistics Descriptions:**
 
 | Statistic | Description |

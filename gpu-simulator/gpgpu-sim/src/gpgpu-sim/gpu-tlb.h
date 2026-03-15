@@ -33,6 +33,7 @@
 #include <map>
 #include <unordered_set>
 #include <vector>
+#include <zlib.h>
 #include "../abstract_hardware_model.h"
 #include "mem_fetch.h"
 #include "stats.h"
@@ -656,6 +657,7 @@ class tlb_tag_array {
   tlb_tag_array(const char *name, const tlb_config &config, unsigned core_id,
                 shader_core_stats *stats);
   ~tlb_tag_array();
+  void close_trace_files();
 
   // Set L2 TLB for hierarchical lookups
   void set_l2_tlb(tlb_tag_array *l2_tlb) { m_l2_tlb = l2_tlb; }
@@ -744,6 +746,12 @@ class tlb_tag_array {
 
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
+  void emit_l1_access_trace(new_addr_type vaddr, mem_fetch *mf,
+                            unsigned long long cycle,
+                            enum tlb_request_status classification_status,
+                            enum tlb_request_status state_status);
+  void emit_mem_request_trace(new_addr_type vaddr, mem_fetch *mf,
+                              unsigned long long cycle);
 
   // Simulate address translation (identity mapping for now)
   new_addr_type simulate_translation(new_addr_type vpn) const {
@@ -810,6 +818,12 @@ class tlb_tag_array {
 
   // Current cycle
   unsigned long long m_current_cycle;
+  FILE *m_l1_trace_fp;
+  gzFile m_l1_trace_gzfp;
+  bool m_l1_trace_use_gzip;
+  FILE *m_mem_req_trace_fp;
+  gzFile m_mem_req_trace_gzfp;
+  bool m_mem_req_trace_use_gzip;
 };
 
 #endif  // GPU_TLB_H

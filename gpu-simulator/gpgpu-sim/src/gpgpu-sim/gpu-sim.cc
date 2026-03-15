@@ -1496,6 +1496,25 @@ void gpgpu_sim::deadlock_debug_dump() const {
       printf("  ... truncated to first %u stalled cores\n", kMaxCoreSummary);
     }
   }
+  const unsigned kMaxDetailedCores = 4;
+  const unsigned kMaxWarpsPerCore = 16;
+  if (!stalled_sids.empty()) {
+    printf("  Warp stall reason samples (up to %u cores, %u warps/core):\n",
+           kMaxDetailedCores, kMaxWarpsPerCore);
+    unsigned detailed_count = 0;
+    for (unsigned i = 0; i < stalled_sids.size() &&
+                        detailed_count < kMaxDetailedCores;
+         ++i) {
+      unsigned sid = stalled_sids[i];
+      unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
+      if (m_cluster[cluster_id] == NULL ||
+          !m_cluster[cluster_id]->print_warp_stall_reasons_for_sid(
+              stdout, sid, kMaxWarpsPerCore)) {
+        printf("  Core %u warp stall sample unavailable.\n", sid);
+      }
+      detailed_count++;
+    }
+  }
   printf("  Full per-core pipeline dump skipped to keep deadlock logs concise.\n");
 
   printf("=======================================================\n");
@@ -1844,12 +1863,6 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   // Print TLB MSHR statistics
   printf("\n========= TLB MSHR Statistics =========\n");
 
-  // Print L1 TLB statistics from first core as representative sample
-  if (m_cluster[0] != NULL) {
-    printf("\n--- L1 TLB Sample (from core 0) ---\n");
-    m_cluster[0]->print_tlb_stats(stdout);
-  }
-
   // Print L2 TLB MSHR statistics (shared TLB)
   if (m_L2_TLB != NULL) {
     m_L2_TLB->print_stats(stdout);
@@ -1862,6 +1875,26 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
     m_shader_stats->print_translation_latency_breakdown(stdout);
   }
   printf("========================================\n\n");
+
+  
+  // Print L1 TLB statistics from selected cores as representative samples
+  const unsigned sample_cores[] = {0, 18, 40};
+  const unsigned total_cores = m_shader_config->num_shader();
+  for (unsigned i = 0; i < sizeof(sample_cores) / sizeof(sample_cores[0]); ++i) {
+    unsigned sid = sample_cores[i];
+    if (sid >= total_cores) {
+      printf("\n--- L1 TLB Sample (core %u skipped: total cores = %u) ---\n", sid,
+             total_cores);
+      continue;
+    }
+
+    unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
+    printf("\n--- L1 TLB Sample (from core %u) ---\n", sid);
+    if (m_cluster[cluster_id] == NULL ||
+        !m_cluster[cluster_id]->print_tlb_stats_for_sid(stdout, sid)) {
+      printf("Core %u sample unavailable.\n", sid);
+    }
+  }
 
   if (m_config.gpgpu_cflog_interval != 0) {
     spill_log_to_file(stdout, 1, gpu_sim_cycle);

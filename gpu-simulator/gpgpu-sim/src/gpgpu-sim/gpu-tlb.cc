@@ -24,9 +24,39 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include "gpu-tlb.h"
+#include <errno.h>
 #include <assert.h>
+#include <algorithm>
+#include <cstdlib>
 #include <string.h>
 #include "shader.h"
+
+namespace {
+std::vector<tlb_tag_array *> g_trace_owner_tlbs;
+bool g_trace_owner_atexit_registered = false;
+
+void close_all_tlb_traces_at_exit() {
+  for (size_t i = 0; i < g_trace_owner_tlbs.size(); ++i) {
+    if (g_trace_owner_tlbs[i]) {
+      g_trace_owner_tlbs[i]->close_trace_files();
+    }
+  }
+}
+
+void register_trace_owner_tlb(tlb_tag_array *tlb) {
+  if (!g_trace_owner_atexit_registered) {
+    std::atexit(close_all_tlb_traces_at_exit);
+    g_trace_owner_atexit_registered = true;
+  }
+  g_trace_owner_tlbs.push_back(tlb);
+}
+
+void unregister_trace_owner_tlb(tlb_tag_array *tlb) {
+  g_trace_owner_tlbs.erase(
+      std::remove(g_trace_owner_tlbs.begin(), g_trace_owner_tlbs.end(), tlb),
+      g_trace_owner_tlbs.end());
+}
+}  // namespace
 
 // Helper function to convert status to string
 const char *tlb_request_status_str(enum tlb_request_status status) {
@@ -36,6 +66,26 @@ const char *tlb_request_status_str(enum tlb_request_status status) {
 
   assert(status < NUM_TLB_REQUEST_STATUS);
   return tlb_request_status_str[status];
+}
+
+// Classification view for trace analysis:
+// - TLB_MISS_PENDING is still a miss classification, while pending is state.
+static const char *tlb_trace_classification_str(enum tlb_request_status status) {
+  switch (status) {
+    case TLB_HIT:
+      return "TLB_HIT";
+    case TLB_MISS:
+    case TLB_MISS_PENDING:
+      return "TLB_MISS";
+    default:
+      return tlb_request_status_str(status);
+  }
+}
+
+// Runtime state view for trace analysis.
+static const char *tlb_trace_state_str(enum tlb_request_status status) {
+  if (status == TLB_HIT) return "TLB_READY";
+  return tlb_request_status_str(status);
 }
 
 // Helper function to convert page size to string
@@ -1183,7 +1233,31 @@ unsigned tlb_bandwidth_management::get_free_ports() const {
 
 tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
                              unsigned core_id, shader_core_stats *stats)
-    : m_name(name), m_config(config), m_core_id(core_id), m_stats(stats) {
+    : m_name(name ? name : ""),
+      m_config(config),
+      m_core_id(core_id),
+      m_stats(stats) {
+  // Defensive fallback: keep shared-L2 stats headers stable even if caller
+  // accidentally passes an empty name.
+  if (m_name.empty()) {
+    if (m_core_id == 0) {
+      if (m_config.get_page_size_type() == PAGE_2MB) {
+        m_name = "L2_TLB_2MB_SHARED";
+      } else if (m_config.get_page_size_type() == PAGE_4KB) {
+        m_name = "L2_TLB_4KB_SHARED";
+      } else {
+        m_name = "L2_TLB_SHARED";
+      }
+    } else {
+      char fallback_name[64];
+      snprintf(fallback_name, sizeof(fallback_name), "TLB_UNNAMED_CORE_%03u",
+               m_core_id);
+      m_name = fallback_name;
+    }
+    fprintf(stderr, "WARNING: Empty TLB name detected. Using fallback '%s'.\n",
+            m_name.c_str());
+  }
+
   // Initialize TLB entries
   m_entries.resize(m_config.get_num_entries());
   for (unsigned i = 0; i < m_config.get_num_entries(); i++) {
@@ -1234,6 +1308,82 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
   m_page_fault_latency_2mb = 0;
+  m_l1_trace_fp = NULL;
+  m_l1_trace_gzfp = NULL;
+  m_l1_trace_use_gzip = false;
+  m_mem_req_trace_fp = NULL;
+  m_mem_req_trace_gzfp = NULL;
+  m_mem_req_trace_use_gzip = false;
+
+  // Optional per-L1 TLB trace (enable with ACCELSIM_L1_TLB_TRACE_FILE=<prefix>)
+  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+  if (is_l1_tlb) {
+    const char *trace_prefix = getenv("ACCELSIM_L1_TLB_TRACE_FILE");
+    if (trace_prefix && trace_prefix[0] != '\0') {
+      const char *trace_gzip = getenv("ACCELSIM_L1_TLB_TRACE_GZIP");
+      m_l1_trace_use_gzip = (trace_gzip && strcmp(trace_gzip, "0") != 0);
+      std::string trace_path = std::string(trace_prefix) + "." + m_name + ".csv";
+      if (m_l1_trace_use_gzip) {
+        trace_path += ".gz";
+        m_l1_trace_gzfp = gzopen(trace_path.c_str(), "wb");
+      } else {
+        m_l1_trace_fp = fopen(trace_path.c_str(), "w");
+      }
+
+      if (m_l1_trace_fp || m_l1_trace_gzfp) {
+        const char *header =
+            "cycle,core,tlb,request_uid,warp_id,inst_uid,pc,status,state,"
+            "vpn,vaddr,pfn,paddr,is_load,is_store\n";
+        if (m_l1_trace_use_gzip) {
+          gzputs(m_l1_trace_gzfp, header);
+        } else {
+          fputs(header, m_l1_trace_fp);
+          fflush(m_l1_trace_fp);
+        }
+        printf("Enabled L1 TLB trace for %s -> %s\n", m_name.c_str(),
+               trace_path.c_str());
+      } else {
+        fprintf(stderr,
+                "WARNING: Could not open L1 TLB trace file '%s' for %s: %s\n",
+                trace_path.c_str(), m_name.c_str(), strerror(errno));
+      }
+    }
+  }
+
+  // Optional app-level memory-request trace (no hit/miss/state fields).
+  // Enable with ACCELSIM_MEM_REQ_TRACE_FILE=<prefix>.
+  if (is_l1_tlb) {
+    const char *trace_prefix = getenv("ACCELSIM_MEM_REQ_TRACE_FILE");
+    if (trace_prefix && trace_prefix[0] != '\0') {
+      const char *trace_gzip = getenv("ACCELSIM_MEM_REQ_TRACE_GZIP");
+      m_mem_req_trace_use_gzip = (trace_gzip && strcmp(trace_gzip, "0") != 0);
+      std::string trace_path =
+          std::string(trace_prefix) + ".mem_req." + m_name + ".csv";
+      if (m_mem_req_trace_use_gzip) {
+        trace_path += ".gz";
+        m_mem_req_trace_gzfp = gzopen(trace_path.c_str(), "wb");
+      } else {
+        m_mem_req_trace_fp = fopen(trace_path.c_str(), "w");
+      }
+
+      if (m_mem_req_trace_fp || m_mem_req_trace_gzfp) {
+        const char *header =
+            "cycle,core,request_uid,warp_id,inst_uid,pc,vpn,vaddr,pfn,paddr,is_load,is_store\n";
+        if (m_mem_req_trace_use_gzip) {
+          gzputs(m_mem_req_trace_gzfp, header);
+        } else {
+          fputs(header, m_mem_req_trace_fp);
+          fflush(m_mem_req_trace_fp);
+        }
+        printf("Enabled MEM-REQ trace for %s -> %s\n", m_name.c_str(),
+               trace_path.c_str());
+      } else {
+        fprintf(stderr,
+                "WARNING: Could not open MEM-REQ trace file '%s' for %s: %s\n",
+                trace_path.c_str(), m_name.c_str(), strerror(errno));
+      }
+    }
+  }
 
   // Print initialization message
   if (m_config.is_fully_associative()) {
@@ -1246,6 +1396,8 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
            m_config.get_num_sets(), m_config.get_num_ways(),
            m_config.get_page_size_KB());
   }
+
+  register_trace_owner_tlb(this);
 }
 
 void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
@@ -1279,7 +1431,29 @@ unsigned tlb_tag_array::get_page_fault_latency_cycles() const {
   return 0;
 }
 
+void tlb_tag_array::close_trace_files() {
+  if (m_l1_trace_fp) {
+    fclose(m_l1_trace_fp);
+    m_l1_trace_fp = NULL;
+  }
+  if (m_l1_trace_gzfp) {
+    gzclose(m_l1_trace_gzfp);
+    m_l1_trace_gzfp = NULL;
+  }
+  if (m_mem_req_trace_fp) {
+    fclose(m_mem_req_trace_fp);
+    m_mem_req_trace_fp = NULL;
+  }
+  if (m_mem_req_trace_gzfp) {
+    gzclose(m_mem_req_trace_gzfp);
+    m_mem_req_trace_gzfp = NULL;
+  }
+}
+
 tlb_tag_array::~tlb_tag_array() {
+  unregister_trace_owner_tlb(this);
+  close_trace_files();
+
   // Cleanup MSHR table
   if (m_mshrs) {
     delete m_mshrs;
@@ -1329,8 +1503,42 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   const bool is_shared_l2 =
       m_name.find("L2_TLB_") != std::string::npos &&
       m_name.find("SHARED") != std::string::npos;
+  enum tlb_request_status l1_classification_status = TLB_MISS;
+  bool l1_classification_valid = false;
   bool count_forwarded_l2_request = false;
   bool count_unique_l1_access = true;
+  if (is_l1_tlb && mf != NULL && !mf->is_mem_req_trace_emitted()) {
+    emit_mem_request_trace(vaddr, mf, cycle);
+    mf->mark_mem_req_trace_emitted();
+  }
+  auto return_status = [&](enum tlb_request_status status)
+      -> enum tlb_request_status {
+    if (is_l1_tlb && mf != NULL) {
+      // Emit one line per memory request and skip retry/resource-throttle noise.
+      const bool resource_retry =
+          (status == TLB_PORT_BUSY || status == TLB_RESERVATION_FAIL ||
+           status == TLB_PAGE_WALK_QUEUE_FULL);
+      if (!mf->is_l1_tlb_trace_emitted() && !resource_retry) {
+        enum tlb_request_status classification_status = status;
+        if (mf->has_l1_tlb_first_classification()) {
+          classification_status = mf->is_l1_tlb_first_classification_miss()
+                                      ? TLB_MISS
+                                      : TLB_HIT;
+        } else if (l1_classification_valid) {
+          classification_status = l1_classification_status;
+        }
+        emit_l1_access_trace(vaddr, mf, cycle, classification_status, status);
+        mf->mark_l1_tlb_trace_emitted();
+      }
+    } else if (is_l1_tlb) {
+      enum tlb_request_status classification_status = status;
+      if (l1_classification_valid) {
+        classification_status = l1_classification_status;
+      }
+      emit_l1_access_trace(vaddr, mf, cycle, classification_status, status);
+    }
+    return status;
+  };
 
   if (m_stats && m_name.find("L1D_TLB_4KB_") == 0) {
     m_stats->record_unique_tlb_vpn_4kb(vpn);
@@ -1351,7 +1559,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   // Step 0: Check port availability (before any TLB access)
   if (m_bandwidth_mgmt && !m_bandwidth_mgmt->port_available()) {
     m_port_stalls++;
-    return TLB_PORT_BUSY;  // Port contention - retry later
+    return return_status(TLB_PORT_BUSY);  // Port contention - retry later
   }
 
   // Reserve a port for this access
@@ -1391,6 +1599,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
 
   // Check if VPN is in TLB
   int entry_idx = find_entry(vpn);
+  if (is_l1_tlb) {
+    l1_classification_status = (entry_idx >= 0) ? TLB_HIT : TLB_MISS;
+    l1_classification_valid = true;
+    if (mf != NULL && !mf->has_l1_tlb_first_classification()) {
+      mf->set_l1_tlb_first_classification(entry_idx < 0);
+    }
+  }
 
   if (entry_idx >= 0) {
     // TLB HIT
@@ -1409,7 +1624,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
        // Reset to avoid double counting if for some reason accessed again (unlikely for Hit)
        // mf->set_tlb_request_cycle(0); // Keep it just in case useful for other stats
     }
-    return TLB_HIT;
+    return return_status(TLB_HIT);
   }
 
   // TLB MISS - check L2 TLB if available
@@ -1440,7 +1655,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
-      return TLB_HIT;
+      return return_status(TLB_HIT);
     } else {
       // L2 TLB MISS - forward to L2 to initiate page walk
       // L2 will handle the miss, initiate page walk, and eventually fill both L2 and L1
@@ -1450,7 +1665,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // ALWAYS return after delegating to L2 - L1 never does page walks when L2 exists
       m_stall_count++;
       update_stats(false, true, true, count_unique_l1_access);
-      return l2_miss_status;
+      return return_status(l2_miss_status);
     }
   }
 
@@ -1462,7 +1677,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // Already tracked by this VPN's MSHR entry; do not re-merge on retries.
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
-      return TLB_MISS_PENDING;
+      return return_status(TLB_MISS_PENDING);
     }
     bool mshr_avail = !m_mshrs->full(vpn);
 
@@ -1477,7 +1692,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
-      return TLB_MISS_PENDING;
+      return return_status(TLB_MISS_PENDING);
 
     } else if (!mshr_hit && mshr_avail) {
       // MSHR MISS: Allocate new entry and start page walk
@@ -1500,7 +1715,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
             // Queue full, return stall status
             m_stall_count++;
             update_stats(false, false, true, count_unique_l1_access);
-            return TLB_PAGE_WALK_QUEUE_FULL;
+            return return_status(TLB_PAGE_WALK_QUEUE_FULL);
           }
           if (is_shared_l2) {
             // Shared-L2 true misses are misses that actually start a page walk.
@@ -1542,7 +1757,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
-      return TLB_MISS_PENDING;
+      return return_status(TLB_MISS_PENDING);
 
     } else {
       // MSHR FULL: Cannot handle this miss now
@@ -1553,7 +1768,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_mshr_fail_stalls++;
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
-      return TLB_RESERVATION_FAIL;
+      return return_status(TLB_RESERVATION_FAIL);
     }
   } else {
     // Legacy mode: No MSHR, use old page walk tracker coalescing
@@ -1567,7 +1782,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
-      return TLB_MISS_PENDING;
+      return return_status(TLB_MISS_PENDING);
     }
 
     // New TLB MISS - initiate page walk
@@ -1586,7 +1801,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           // Queue full, return stall status
           m_stall_count++;
           update_stats(false, false, true, count_unique_l1_access);
-          return TLB_PAGE_WALK_QUEUE_FULL;
+          return return_status(TLB_PAGE_WALK_QUEUE_FULL);
         }
       } else {
         // Sequential multi-level walk
@@ -1606,7 +1821,145 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     if (mf->get_tlb_request_cycle() > 0) {
        m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
     }
-    return TLB_MISS;
+    return return_status(TLB_MISS);
+  }
+}
+
+void tlb_tag_array::emit_mem_request_trace(new_addr_type vaddr, mem_fetch *mf,
+                                           unsigned long long cycle) {
+  if (!m_mem_req_trace_fp && !m_mem_req_trace_gzfp) {
+    return;
+  }
+
+  unsigned request_uid = 0;
+  unsigned warp_id = 0;
+  unsigned inst_uid = 0;
+  unsigned long long pc = 0;
+  bool is_load = false;
+  bool is_store = false;
+
+  if (mf != NULL) {
+    request_uid = mf->get_request_uid();
+    warp_id = mf->get_wid();
+    pc = mf->get_pc();
+    const warp_inst_t &inst = mf->get_inst();
+    inst_uid = inst.get_uid();
+    if (!inst.empty()) {
+      is_load = inst.is_load();
+      is_store = inst.is_store();
+    }
+  }
+
+  const new_addr_type vpn = get_vpn(vaddr);
+  bool has_pfn = false;
+  new_addr_type pfn = 0;
+  int entry_idx = find_entry(vpn);
+  if (entry_idx >= 0) {
+    pfn = m_entries[entry_idx].m_ppn;
+    has_pfn = true;
+  }
+  bool has_paddr = false;
+  new_addr_type paddr = 0;
+  if (has_pfn) {
+    paddr = (pfn << m_config.get_page_offset_bits()) | get_page_offset(vaddr);
+    has_paddr = true;
+  }
+  char pfn_str[32];
+  char paddr_str[32];
+  if (has_pfn) {
+    snprintf(pfn_str, sizeof(pfn_str), "0x%llx", (unsigned long long)pfn);
+  } else {
+    snprintf(pfn_str, sizeof(pfn_str), "-");
+  }
+  if (has_paddr) {
+    snprintf(paddr_str, sizeof(paddr_str), "0x%llx", (unsigned long long)paddr);
+  } else {
+    snprintf(paddr_str, sizeof(paddr_str), "-");
+  }
+
+  char line[512];
+  snprintf(line, sizeof(line),
+           "%llu,%u,%u,%u,%u,0x%llx,0x%llx,0x%llx,%s,%s,%u,%u\n", cycle, m_core_id,
+           request_uid, warp_id, inst_uid, pc, (unsigned long long)vpn,
+           (unsigned long long)vaddr, pfn_str, paddr_str, is_load ? 1 : 0,
+           is_store ? 1 : 0);
+
+  if (m_mem_req_trace_use_gzip) {
+    gzputs(m_mem_req_trace_gzfp, line);
+  } else {
+    fputs(line, m_mem_req_trace_fp);
+  }
+}
+
+void tlb_tag_array::emit_l1_access_trace(
+    new_addr_type vaddr, mem_fetch *mf, unsigned long long cycle,
+    enum tlb_request_status classification_status,
+    enum tlb_request_status state_status) {
+  if (!m_l1_trace_fp && !m_l1_trace_gzfp) {
+    return;
+  }
+
+  unsigned request_uid = 0;
+  unsigned warp_id = 0;
+  unsigned inst_uid = 0;
+  unsigned long long pc = 0;
+  bool is_load = false;
+  bool is_store = false;
+
+  if (mf != NULL) {
+    request_uid = mf->get_request_uid();
+    warp_id = mf->get_wid();
+    pc = mf->get_pc();
+    const warp_inst_t &inst = mf->get_inst();
+    inst_uid = inst.get_uid();
+    if (!inst.empty()) {
+      is_load = inst.is_load();
+      is_store = inst.is_store();
+    }
+  }
+
+  bool has_paddr = false;
+  new_addr_type paddr = 0;
+  bool has_pfn = false;
+  new_addr_type pfn = 0;
+  if (state_status == TLB_HIT) {
+    int entry_idx = find_entry(get_vpn(vaddr));
+    if (entry_idx >= 0) {
+      const new_addr_type ppn = m_entries[entry_idx].m_ppn;
+      pfn = ppn;
+      has_pfn = true;
+      paddr = (ppn << m_config.get_page_offset_bits()) | get_page_offset(vaddr);
+      has_paddr = true;
+    }
+  }
+
+  char line[512];
+  char pfn_str[32];
+  char paddr_str[32];
+  const new_addr_type vpn = get_vpn(vaddr);
+  if (has_pfn) {
+    snprintf(pfn_str, sizeof(pfn_str), "0x%llx", (unsigned long long)pfn);
+  } else {
+    snprintf(pfn_str, sizeof(pfn_str), "-");
+  }
+  if (has_paddr) {
+    snprintf(paddr_str, sizeof(paddr_str), "0x%llx",
+             (unsigned long long)paddr);
+  } else {
+    snprintf(paddr_str, sizeof(paddr_str), "-");
+  }
+  snprintf(line, sizeof(line),
+           "%llu,%u,%s,%u,%u,%u,0x%llx,%s,%s,0x%llx,0x%llx,%s,%s,%u,%u\n", cycle,
+           m_core_id, m_name.c_str(), request_uid, warp_id, inst_uid, pc,
+           tlb_trace_classification_str(classification_status),
+           tlb_trace_state_str(state_status),
+           (unsigned long long)vpn, (unsigned long long)vaddr, pfn_str,
+           paddr_str, is_load ? 1 : 0, is_store ? 1 : 0);
+
+  if (m_l1_trace_use_gzip) {
+    gzputs(m_l1_trace_gzfp, line);
+  } else {
+    fputs(line, m_l1_trace_fp);
   }
 }
 
@@ -1960,8 +2313,10 @@ void tlb_tag_array::print(FILE *fp) const {
     }
   }
 
-  // Print multi-level page walk statistics if enabled
-  if (m_page_walk_config.is_enabled()) {
+  // Page-walk behavior is owned by lower/shared levels in hierarchical mode.
+  // Hide page-walk sections in per-core L1 sample blocks to avoid confusion.
+  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+  if (m_page_walk_config.is_enabled() && !is_l1_tlb) {
     fprintf(fp, "\n--- Multi-Level Page Walk Statistics ---\n");
     fprintf(fp, "Page Table Levels: %u\n", m_page_walk_config.get_num_levels());
     fprintf(fp, "Level Latencies:   [");

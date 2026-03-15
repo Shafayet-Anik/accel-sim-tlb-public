@@ -115,6 +115,20 @@ class mem_fetch {
   void mark_l1_tlb_accounted() { m_l1_tlb_accounted = true; }
   bool is_l2_tlb_accounted() const { return m_l2_tlb_accounted; }
   void mark_l2_tlb_accounted() { m_l2_tlb_accounted = true; }
+  bool is_l1_tlb_trace_emitted() const { return m_l1_tlb_trace_emitted; }
+  void mark_l1_tlb_trace_emitted() { m_l1_tlb_trace_emitted = true; }
+  bool is_mem_req_trace_emitted() const { return m_mem_req_trace_emitted; }
+  void mark_mem_req_trace_emitted() { m_mem_req_trace_emitted = true; }
+  bool has_l1_tlb_first_classification() const {
+    return m_l1_tlb_first_classification_set;
+  }
+  bool is_l1_tlb_first_classification_miss() const {
+    return m_l1_tlb_first_is_miss;
+  }
+  void set_l1_tlb_first_classification(bool is_miss) {
+    m_l1_tlb_first_classification_set = true;
+    m_l1_tlb_first_is_miss = is_miss;
+  }
 
   enum mem_access_type get_access_type() const { return m_access.get_type(); }
   const active_mask_t &get_access_warp_mask() const {
@@ -177,6 +191,10 @@ class mem_fetch {
   unsigned long long m_tlb_request_cycle; // Cycle when first TLB request was made
   bool m_l1_tlb_accounted;  // True once this request is accounted in L1 TLB access stats
   bool m_l2_tlb_accounted;  // True once this request is accounted in shared L2 TLB stats
+  bool m_l1_tlb_trace_emitted; // True once one L1 TLB trace line has been emitted for this request
+  bool m_mem_req_trace_emitted; // True once one app-level mem-request trace line has been emitted for this request
+  bool m_l1_tlb_first_classification_set; // True once first L1 classification is captured for this request
+  bool m_l1_tlb_first_is_miss; // First L1 classification for this request (true=MISS, false=HIT)
 
   static unsigned sm_next_mf_request_uid;
 
