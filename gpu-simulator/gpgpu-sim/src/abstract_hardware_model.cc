@@ -492,6 +492,40 @@ unsigned warp_inst_t::count_unique_pages(unsigned page_size_bytes) const {
   return pages.size();
 }
 
+unsigned warp_inst_t::count_unique_vpn_strides(unsigned page_size_bytes) const {
+  if (!m_per_scalar_thread_valid || page_size_bytes == 0) return 0;
+  if (m_warp_active_mask.count() <= 1) return 0;
+
+  std::set<long long> unique_strides;
+  bool has_prev = false;
+  new_addr_type prev_vpn = 0;
+
+  for (unsigned thread = 0; thread < m_config->warp_size; thread++) {
+    if (!active(thread)) continue;
+
+    bool found_addr = false;
+    new_addr_type first_addr = 0;
+    for (unsigned access = 0; access < MAX_ACCESSES_PER_INSN_PER_THREAD; access++) {
+      new_addr_type addr = m_per_scalar_thread[thread].memreqaddr[access];
+      if (addr == 0) break;
+      first_addr = addr;
+      found_addr = true;
+      break;
+    }
+    if (!found_addr) continue;
+
+    new_addr_type curr_vpn = first_addr / page_size_bytes;
+    if (has_prev) {
+      long long stride = (long long)curr_vpn - (long long)prev_vpn;
+      unique_strides.insert(stride);
+    }
+    prev_vpn = curr_vpn;
+    has_prev = true;
+  }
+
+  return unique_strides.size();
+}
+
 void warp_inst_t::memory_coalescing_arch(bool is_write,
                                          mem_access_type access_type) {
   // see the CUDA manual where it discusses coalescing rules before reading this

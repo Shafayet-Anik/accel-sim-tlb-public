@@ -1328,6 +1328,12 @@ class baseline_cache : public cache_t {
   void invalidate() { m_tag_array->invalidate(); }
   void print(FILE *fp, unsigned &accesses, unsigned &misses) const;
   void display_state(FILE *fp) const;
+  enum cache_request_status debug_probe(new_addr_type addr,
+                                        mem_fetch *mf) const {
+    unsigned idx = (unsigned)-1;
+    return m_tag_array->probe(m_config.block_addr(addr), idx, mf,
+                              mf ? mf->is_write() : false, true);
+  }
 
   // Stat collection
   const cache_stats &get_stats() const { return m_stats; }

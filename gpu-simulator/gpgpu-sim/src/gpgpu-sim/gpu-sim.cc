@@ -276,6 +276,9 @@ void memory_config::reg_options(class OptionParser *opp) {
                          "track and display latency statistics 0x2 enables MC, "
                          "0x4 enables queue logs",
                          "0");
+  option_parser_register(opp, "-enable_dram_verbose_stats", OPT_BOOL,
+                         &enable_dram_verbose_stats,
+                         "Enable verbose per-partition DRAM stat printing", "1");
   option_parser_register(opp, "-gpgpu_frfcfs_dram_sched_queue_size", OPT_INT32,
                          &gpgpu_frfcfs_dram_sched_queue_size,
                          "0 = unlimited (default); # entries per chip", "0");
@@ -433,6 +436,16 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          &m_page_fault_latency_2mb,
                          "Additional page fault latency in cycles for 2MB pages",
                          "0");
+
+  option_parser_register(opp, "-gpgpu_enable_dead_entry_stats", OPT_BOOL,
+                         &m_enable_dead_entry_stats,
+                         "Enable dead-entry miss statistics and tracking in TLBs",
+                         "1");
+
+  option_parser_register(
+      opp, "-gpgpu_latpc_config", OPT_CSTR, &m_latpc_config.m_config_string,
+      "LatPC model config {base|latpc|on|<entries>:<assoc>:<pc_shift>:<max_adjust>}",
+      "none");
 
   option_parser_register(opp, "-gpgpu_perfect_mem", OPT_BOOL,
                          &gpgpu_perfect_mem,
@@ -1011,8 +1024,10 @@ void exec_gpgpu_sim::createSIMTCluster() {
                                  m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
     m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB->set_latpc_config(m_shader_config->m_latpc_config);
     m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
                                        m_shader_config->m_page_fault_latency_2mb);
+    m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1024,9 +1039,11 @@ void exec_gpgpu_sim::createSIMTCluster() {
                                      m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
     m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB_2MB->set_latpc_config(m_shader_config->m_latpc_config);
     m_L2_TLB_2MB->set_page_fault_latencies(
         m_shader_config->m_page_fault_latency_4kb,
         m_shader_config->m_page_fault_latency_2mb);
+    m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1052,8 +1069,10 @@ void sst_gpgpu_sim::createSIMTCluster() {
                                  m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB (fixes 0% PTW activity bug)
     m_L2_TLB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB->set_latpc_config(m_shader_config->m_latpc_config);
     m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
                                        m_shader_config->m_page_fault_latency_2mb);
+    m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1065,9 +1084,11 @@ void sst_gpgpu_sim::createSIMTCluster() {
                                      m_shader_stats);
     // CRITICAL FIX: Enable page walk for L2 TLB 2MB (consistency with 4KB TLB)
     m_L2_TLB_2MB->set_page_walk_config(m_shader_config->m_page_walk_config);
+    m_L2_TLB_2MB->set_latpc_config(m_shader_config->m_latpc_config);
     m_L2_TLB_2MB->set_page_fault_latencies(
         m_shader_config->m_page_fault_latency_4kb,
         m_shader_config->m_page_fault_latency_2mb);
+    m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1400,6 +1421,21 @@ static const char *safe_cfg_str(const char *s) {
   return s ? s : "<unset>";
 }
 
+bool gpgpu_sim::has_inflight_backend_work() const {
+  if (icnt_busy()) return true;
+
+  for (unsigned i = 0; i < m_memory_config->m_n_mem; ++i) {
+    if (m_memory_partition_unit[i] && m_memory_partition_unit[i]->busy()) {
+      return true;
+    }
+  }
+
+  if (m_L2_TLB && m_L2_TLB->has_inflight_translation()) return true;
+  if (m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation()) return true;
+
+  return false;
+}
+
 void gpgpu_sim::deadlock_debug_dump() const {
   printf("\n================ DEADLOCK DEBUG DUMP ================\n");
   printf("Progress:\n");
@@ -1431,6 +1467,8 @@ void gpgpu_sim::deadlock_debug_dump() const {
          safe_cfg_str(m_shader_config->m_L2_TLB_2MB_config.m_config_string));
   printf("  -gpgpu_page_walk_config %s\n",
          safe_cfg_str(m_shader_config->m_page_walk_config.m_config_string));
+  printf("  -gpgpu_latpc_config %s\n",
+         safe_cfg_str(m_shader_config->m_latpc_config.m_config_string));
   printf("  -gpgpu_page_fault_latency_4kb %u\n",
          m_shader_config->m_page_fault_latency_4kb);
   printf("  -gpgpu_page_fault_latency_2mb %u\n",
@@ -1511,6 +1549,10 @@ void gpgpu_sim::deadlock_debug_dump() const {
           !m_cluster[cluster_id]->print_warp_stall_reasons_for_sid(
               stdout, sid, kMaxWarpsPerCore)) {
         printf("  Core %u warp stall sample unavailable.\n", sid);
+      }
+      if (m_cluster[cluster_id] == NULL ||
+          !m_cluster[cluster_id]->print_tlb_deadlock_debug_for_sid(stdout, sid)) {
+        printf("  Core %u L1 TLB deadlock debug unavailable.\n", sid);
       }
       detailed_count++;
     }
@@ -1789,6 +1831,26 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   shader_print_scheduler_stat(stdout, false);
 
   m_shader_stats->print(stdout);
+
+ // Print L1 TLB statistics from selected cores as representative samples
+  const unsigned sample_cores[] = {0, 18, 40};
+  const unsigned total_cores = m_shader_config->num_shader();
+  for (unsigned i = 0; i < sizeof(sample_cores) / sizeof(sample_cores[0]); ++i) {
+    unsigned sid = sample_cores[i];
+    if (sid >= total_cores) {
+      printf("\n--- L1 TLB Sample (core %u skipped: total cores = %u) ---\n", sid,
+             total_cores);
+      continue;
+    }
+
+    unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
+    printf("\n--- L1 TLB Sample (from core %u) ---\n", sid);
+    if (m_cluster[cluster_id] == NULL ||
+        !m_cluster[cluster_id]->print_tlb_stats_for_sid(stdout, sid)) {
+      printf("Core %u sample unavailable.\n", sid);
+    }
+  }
+
 #ifdef GPGPUSIM_POWER_MODEL
   if (m_config.g_power_simulation_enabled) {
     if (m_config.g_power_simulation_mode > 0) {
@@ -1826,7 +1888,7 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
     l2_css.clear();
     total_l2_css.clear();
 
-    printf("\n========= L2 cache stats =========\n");
+    printf("\n========= L2 cache stats ===========\n");
     for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
       m_memory_sub_partition[i]->accumulate_L2cache_stats(l2_stats);
       m_memory_sub_partition[i]->get_L2cache_sub_stats(l2_css);
@@ -1876,25 +1938,6 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   }
   printf("========================================\n\n");
 
-  
-  // Print L1 TLB statistics from selected cores as representative samples
-  const unsigned sample_cores[] = {0, 18, 40};
-  const unsigned total_cores = m_shader_config->num_shader();
-  for (unsigned i = 0; i < sizeof(sample_cores) / sizeof(sample_cores[0]); ++i) {
-    unsigned sid = sample_cores[i];
-    if (sid >= total_cores) {
-      printf("\n--- L1 TLB Sample (core %u skipped: total cores = %u) ---\n", sid,
-             total_cores);
-      continue;
-    }
-
-    unsigned cluster_id = m_shader_config->sid_to_cluster(sid);
-    printf("\n--- L1 TLB Sample (from core %u) ---\n", sid);
-    if (m_cluster[cluster_id] == NULL ||
-        !m_cluster[cluster_id]->print_tlb_stats_for_sid(stdout, sid)) {
-      printf("Core %u sample unavailable.\n", sid);
-    }
-  }
 
   if (m_config.gpgpu_cflog_interval != 0) {
     spill_log_to_file(stdout, 1, gpu_sim_cycle);
@@ -2445,7 +2488,7 @@ void gpgpu_sim::cycle() {
     gpu_sim_cycle++;
     
     // Heartbeat for debugging stalls
-    if (gpu_sim_cycle < 1000 || gpu_sim_cycle % 10000 == 0) {
+    if (gpu_sim_cycle < 100 || gpu_sim_cycle % 100000 == 0) {
         printf("GPGPU-Sim Cycle: %lld\n", gpu_sim_cycle);
         fflush(stdout);
     }
@@ -2554,17 +2597,11 @@ void gpgpu_sim::cycle() {
     if (!(gpu_sim_cycle % 50000)) {
       // deadlock detection
       if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-        bool inflight_translation = false;
-        if (m_L2_TLB && m_L2_TLB->has_inflight_translation()) {
-          inflight_translation = true;
-        }
-        if (m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation()) {
-          inflight_translation = true;
-        }
-        if (!inflight_translation) {
+        if (!has_inflight_backend_work()) {
           gpu_deadlock = true;
         } else {
-          // TLB/PTW/PF pipeline is still making progress; defer deadlock trigger.
+          // Memory/TLB/interconnect backend still has inflight work;
+          // defer deadlock trigger and keep monitoring.
           last_gpu_sim_insn = gpu_sim_insn;
         }
       } else {
@@ -2759,16 +2796,11 @@ void sst_gpgpu_sim::SST_cycle() {
   if (!(gpu_sim_cycle % 20000)) {
     // deadlock detection
     if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
-      bool inflight_translation = false;
-      if (m_L2_TLB && m_L2_TLB->has_inflight_translation()) {
-        inflight_translation = true;
-      }
-      if (m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation()) {
-        inflight_translation = true;
-      }
-      if (!inflight_translation) {
+      if (!has_inflight_backend_work()) {
         gpu_deadlock = true;
       } else {
+        // Memory/TLB/interconnect backend still has inflight work;
+        // defer deadlock trigger and keep monitoring.
         last_gpu_sim_insn = gpu_sim_insn;
       }
     } else {

@@ -1406,10 +1406,18 @@ class ldst_unit : public pipelined_simd_unit {
   virtual void active_lanes_in_pipeline();
   virtual bool stallable() const { return true; }
   bool response_buffer_full() const;
+  size_t response_fifo_size() const;
+  unsigned pending_write_register_count(unsigned warp_id) const;
+  unsigned pending_write_txn_count(unsigned warp_id) const;
+  void dump_pending_writes_for_warp(FILE *fout, unsigned warp_id,
+                                    unsigned max_regs) const;
+  void dump_pending_write_history_for_warp(FILE *fout, unsigned warp_id,
+                                           unsigned max_events) const;
   void print(FILE *fout) const;
   void print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                          unsigned &dl1_misses);
   void print_tlb_stats(FILE *fp);
+  void print_tlb_deadlock_debug(FILE *fp);
   void get_cache_stats(unsigned &read_accesses, unsigned &write_accesses,
                        unsigned &read_misses, unsigned &write_misses,
                        unsigned cache_type);
@@ -1471,9 +1479,18 @@ class ldst_unit : public pipelined_simd_unit {
   l1_cache *m_L1D;         // data cache
   tlb_tag_array *m_L1D_TLB;     // data TLB for 4KB pages
   tlb_tag_array *m_L1D_TLB_2MB; // data TLB for 2MB huge pages
+  struct pending_write_debug_event_t {
+    unsigned long long cycle;
+    address_type pc;
+    unsigned regnum;
+    unsigned count;
+    const char *action;
+  };
   std::map<unsigned /*warp_id*/,
            std::map<unsigned /*regnum*/, unsigned /*count*/>>
       m_pending_writes;
+  std::vector<std::deque<pending_write_debug_event_t> >
+      m_pending_write_debug_history;
   std::list<mem_fetch *> m_response_fifo;
   opndcoll_rfu_t *m_operand_collector;
   Scoreboard *m_scoreboard;
@@ -1494,6 +1511,9 @@ class ldst_unit : public pipelined_simd_unit {
 
   std::vector<std::deque<mem_fetch *>> l1_latency_queue;
   void L1_latency_queue_cycle();
+  void record_pending_write_debug_event(unsigned warp_id, unsigned regnum,
+                                        unsigned count, const warp_inst_t &inst,
+                                        const char *action);
 };
 
 enum pipeline_stage_name_t {
@@ -1536,6 +1556,7 @@ class shader_core_config : public core_config {
     gpgpu_ctx = ctx;
     m_page_fault_latency_4kb = 0;
     m_page_fault_latency_2mb = 0;
+    m_enable_dead_entry_stats = true;
   }
 
   void init() {
@@ -1600,6 +1621,9 @@ class shader_core_config : public core_config {
     }
     if (m_page_walk_config.m_config_string) {
       m_page_walk_config.init(m_page_walk_config.m_config_string);
+    }
+    if (m_latpc_config.m_config_string) {
+      m_latpc_config.init(m_latpc_config.m_config_string);
     }
     gpgpu_cache_texl1_linesize = m_L1T_config.get_line_sz();
     gpgpu_cache_constl1_linesize = m_L1C_config.get_line_sz();
@@ -1679,8 +1703,10 @@ class shader_core_config : public core_config {
   mutable tlb_config m_L2_TLB_config;        // L2 TLB for 4KB pages
   mutable tlb_config m_L2_TLB_2MB_config;    // L2 TLB for 2MB huge pages
   mutable page_walk_config m_page_walk_config;
+  mutable latpc_config m_latpc_config;
   unsigned m_page_fault_latency_4kb;         // Extra PF latency for 4KB pages
   unsigned m_page_fault_latency_2mb;         // Extra PF latency for 2MB pages
+  bool m_enable_dead_entry_stats;            // Enable dead-entry miss accounting
 
   bool gpgpu_dwf_reg_bankconflict;
 
@@ -2181,8 +2207,12 @@ class shader_core_stats : public shader_core_stats_pod {
   // New Statistic for LatPC Figure 3
  public:
   std::map<unsigned, unsigned long long> m_translations_per_warp_inst_dist;
+  std::map<unsigned, unsigned long long> m_unique_vpn_strides_per_warp_inst_dist;
   void inc_tlb_translations(unsigned count) {
       if (count > 0) m_translations_per_warp_inst_dist[count]++;
+  }
+  void inc_tlb_unique_vpn_strides(unsigned count) {
+      m_unique_vpn_strides_per_warp_inst_dist[count]++;
   }
 
  private:
@@ -2303,6 +2333,7 @@ class shader_core_ctx : public core_t {
   void print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                          unsigned &dl1_misses);
   void print_tlb_stats(FILE *fp);
+  void print_tlb_deadlock_debug(FILE *fp);
 
   void get_cache_stats(cache_stats &cs);
   void get_L1I_sub_stats(struct cache_sub_stats &css) const;
@@ -2581,6 +2612,10 @@ class shader_core_ctx : public core_t {
       if (m_stats) m_stats->inc_tlb_translations(count);
   }
 
+  void inc_tlb_unique_vpn_strides(unsigned count) {
+      if (m_stats) m_stats->inc_tlb_unique_vpn_strides(count);
+  }
+
   void incspactivelanes_stat(unsigned active_count) {
     m_stats->m_active_sp_lanes[m_sid] =
         m_stats->m_active_sp_lanes[m_sid] + active_count;
@@ -2832,6 +2867,7 @@ class simt_core_cluster {
                          unsigned &dl1_misses) const;
   void print_tlb_stats(FILE *fp) const;
   bool print_tlb_stats_for_sid(FILE *fp, unsigned sid) const;
+  bool print_tlb_deadlock_debug_for_sid(FILE *fp, unsigned sid) const;
   bool print_warp_stall_reasons_for_sid(FILE *fp, unsigned sid,
                                         unsigned max_warps) const;
 

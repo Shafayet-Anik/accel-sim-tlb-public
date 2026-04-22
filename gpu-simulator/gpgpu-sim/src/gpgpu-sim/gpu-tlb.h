@@ -36,6 +36,8 @@
 #include <zlib.h>
 #include "../abstract_hardware_model.h"
 #include "mem_fetch.h"
+#include "TLB_models/LatPC.h"
+#include "TLB_models/LatPCRegularity.h"
 #include "stats.h"
 
 // Forward declarations
@@ -385,7 +387,8 @@ class page_walk_tracker {
   void initiate_multilevel_walk(new_addr_type vpn, mem_fetch *mf,
                                 unsigned long long start_cycle,
                                 const page_walk_config &config,
-                                page_size_t page_size = PAGE_4KB);
+                                page_size_t page_size = PAGE_4KB,
+                                unsigned latpc_extra_latency = 0);
 
   // Add a request to an existing pending walk
   void add_pending_request(new_addr_type vpn, mem_fetch *mf);
@@ -394,7 +397,8 @@ class page_walk_tracker {
   bool initiate_parallel_walk(new_addr_type vpn, mem_fetch *mf,
                               unsigned long long cycle,
                               const page_walk_config &config,
-                              page_size_t page_size = PAGE_4KB);
+                              page_size_t page_size = PAGE_4KB,
+                              unsigned latpc_extra_latency = 0);
   bool is_parallel_walker_queue_full() const;
   unsigned get_num_active_walkers() const;
   unsigned get_walk_queue_depth() const;
@@ -577,52 +581,102 @@ class page_walk_tracker {
 // Manages concurrent TLB misses and request coalescing
 class tlb_mshr_table {
  public:
+  struct request_key {
+    request_key()
+        : use_compression(false),
+          base_vpn(0),
+          stride(0),
+          index(0),
+          valid_mask(0x1u) {}
+
+    bool use_compression;
+    new_addr_type base_vpn;
+    int stride;
+    unsigned index;
+    unsigned valid_mask;
+  };
+
   tlb_mshr_table(unsigned num_entries, unsigned max_merged);
   ~tlb_mshr_table();
 
-  // Check if VPN already has pending page walk
+  void set_latpc_compression(bool enabled) { m_latpc_compression_enabled = enabled; }
+
+  // Check if an entry exists for this walk VPN (completion path).
   bool probe(new_addr_type vpn) const;
 
-  // Check if this exact request is already merged for this VPN.
-  bool has_request(new_addr_type vpn, mem_fetch *mf) const;
+  // Check if a matching entry exists for this request.
+  bool probe(new_addr_type vpn, const request_key &key) const;
 
-  // Check if can allocate/merge for this VPN
-  bool full(new_addr_type vpn) const;
+  // Check if this exact request is already merged for the matching entry.
+  bool has_request(new_addr_type vpn, mem_fetch *mf, const request_key &key) const;
 
-  // Add or merge request for this VPN
-  void add(new_addr_type vpn, mem_fetch *mf);
+  // Check if can allocate/merge for this request.
+  bool full(new_addr_type vpn, const request_key &key) const;
 
-  // Remove a previously added request (used to rollback failed walk enqueue)
-  void remove(new_addr_type vpn, mem_fetch *mf);
+  // Add or merge request.
+  void add(new_addr_type vpn, mem_fetch *mf, const request_key &key);
 
-  // Mark page walk complete, entry ready to fill TLB
+  // Remove a previously added request (used to rollback failed walk enqueue).
+  void remove(new_addr_type vpn, mem_fetch *mf, const request_key &key);
+
+  // Clear an entire VPN entry, regardless of which requests remain merged into it.
+  void clear_entry(new_addr_type vpn, const request_key &key);
+
+  // Mark page walk complete, entry ready to release merged requests.
   void mark_ready(new_addr_type vpn);
 
-  // Get next ready request
+  // Get next ready request.
   mem_fetch *next_access();
 
-  // Check for ready entries
+  // Check for ready entries.
   bool access_ready() const { return !m_current_response.empty(); }
 
-  // Get number of entries currently in use
-  unsigned get_num_entries() const { return m_data.size(); }
+  // Get number of entries currently in use.
+  unsigned get_num_entries() const {
+    return m_data.size() + m_compressed_data.size();
+  }
 
   // Statistics
   void print_stats(FILE *fp) const;
+  void deadlock_debug_dump(FILE *fp, unsigned max_entries = 8) const;
 
  private:
-  const unsigned m_num_entries;      // Max MSHR entries
-  const unsigned m_max_merged;       // Max requests per entry
+  const unsigned m_num_entries;
+  const unsigned m_max_merged;
+  bool m_latpc_compression_enabled;
+
+  struct compressed_tag {
+    new_addr_type base_vpn;
+    int stride;
+
+    bool operator<(const compressed_tag &rhs) const {
+      if (base_vpn != rhs.base_vpn) return base_vpn < rhs.base_vpn;
+      return stride < rhs.stride;
+    }
+  };
 
   struct mshr_entry {
-    std::list<mem_fetch *> m_list;   // Coalesced requests
-    bool m_ready;                     // Page walk completed
+    std::list<mem_fetch *> m_list;
+    bool m_ready;
+    bool m_is_compressed;
+    new_addr_type m_walk_vpn;
+    new_addr_type m_base_vpn;
+    int m_stride;
+    unsigned m_valid_mask;
   };
 
   typedef std::map<new_addr_type, mshr_entry> table;
-  table m_data;  // VPN → MSHR entry mapping
+  typedef std::map<compressed_tag, mshr_entry> compressed_table;
 
-  std::list<new_addr_type> m_current_response;  // Ready VPNs
+  // Baseline VPN-keyed MSHR entries.
+  table m_data;
+
+  // LATC-style compressed entries keyed by <base_vpn, stride>.
+  compressed_table m_compressed_data;
+  std::map<new_addr_type, compressed_tag> m_walk_vpn_to_compressed_tag;
+
+  // Ready queue stores the walk VPN token for either baseline or compressed entry.
+  std::list<new_addr_type> m_current_response;
 };
 
 // TLB bandwidth/port management
@@ -665,6 +719,10 @@ class tlb_tag_array {
   // Set page walk configuration
   void set_page_walk_config(const page_walk_config &pw_config);
   void set_page_fault_latencies(unsigned latency_4kb, unsigned latency_2mb);
+  void set_latpc_config(const latpc_config &latpc_cfg);
+  void set_dead_entry_stats_enabled(bool enabled) {
+    m_enable_dead_entry_stats = enabled;
+  }
 
   // Main access interface
   enum tlb_request_status access(new_addr_type vaddr, mem_fetch *mf,
@@ -675,6 +733,8 @@ class tlb_tag_array {
 
   // Record probe stats (used for shared L2 TLB accounting)
   void record_probe(bool hit);
+  void debug_dump_request_state(FILE *fp, new_addr_type vaddr,
+                                mem_fetch *mf) const;
 
   // Translate virtual address to physical address
   new_addr_type translate(new_addr_type vaddr) const;
@@ -746,6 +806,9 @@ class tlb_tag_array {
 
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
+  void record_dead_entry_miss(new_addr_type missed_vpn,
+                              unsigned long long cycle);
+  unsigned get_dead_entry_histogram_bin(unsigned long long delta) const;
   void emit_l1_access_trace(new_addr_type vaddr, mem_fetch *mf,
                             unsigned long long cycle,
                             enum tlb_request_status classification_status,
@@ -765,6 +828,9 @@ class tlb_tag_array {
   std::string m_name;
   tlb_config m_config;
   page_walk_config m_page_walk_config;
+  latpc_config m_latpc_config;
+  LatPC m_latpc_model;
+  LatPCRegularityDetector m_latpc_regularity_detector;
   unsigned m_core_id;
   unsigned m_page_fault_latency_4kb;
   unsigned m_page_fault_latency_2mb;
@@ -815,6 +881,11 @@ class tlb_tag_array {
   unsigned long long m_last_total_tlb_reservation_cycles;
   unsigned long long m_last_total_port_stalls;
   unsigned long long m_last_total_mshr_fail_stalls;
+  std::map<new_addr_type, unsigned long long> m_last_evicted_cycle_by_vpn;
+  bool m_enable_dead_entry_stats;
+  unsigned long long m_dead_entry_miss_count;
+  unsigned long long m_dead_entry_delta_sum;
+  std::vector<unsigned long long> m_dead_entry_delta_histogram;
 
   // Current cycle
   unsigned long long m_current_cycle;

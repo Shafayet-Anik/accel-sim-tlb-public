@@ -39,6 +39,8 @@ Scoreboard::Scoreboard(unsigned sid, unsigned n_warps, class gpgpu_t* gpu)
   reg_table.resize(n_warps);
   longopregs.resize(n_warps);
 
+  reg_owner_table.resize(n_warps);
+  reg_debug_history.resize(n_warps);
   m_gpu = gpu;
 }
 
@@ -57,12 +59,14 @@ void Scoreboard::printContents() const {
 
 void Scoreboard::reserveRegister(unsigned wid, unsigned regnum) {
   if (!(reg_table[wid].find(regnum) == reg_table[wid].end())) {
+    recordDebugEvent(wid, regnum, "reserve_dup");
     printf(
         "Error: trying to reserve an already reserved register (sid=%d, "
         "wid=%d, regnum=%d).",
         m_sid, wid, regnum);
     abort();
   }
+  recordDebugEvent(wid, regnum, "reserve");
   SHADER_DPRINTF(SCOREBOARD, "Reserved Register - warp:%d, reg: %d\n", wid,
                  regnum);
   reg_table[wid].insert(regnum);
@@ -70,9 +74,14 @@ void Scoreboard::reserveRegister(unsigned wid, unsigned regnum) {
 
 // Unmark register as write-pending
 void Scoreboard::releaseRegister(unsigned wid, unsigned regnum) {
-  if (!(reg_table[wid].find(regnum) != reg_table[wid].end())) return;
+  if (!(reg_table[wid].find(regnum) != reg_table[wid].end())) {
+    recordDebugEvent(wid, regnum, "release_miss");
+    return;
+  }
+  recordDebugEvent(wid, regnum, "release");
   SHADER_DPRINTF(SCOREBOARD, "Release register - warp:%d, reg: %d\n", wid,
                  regnum);
+  reg_owner_table[wid].erase(regnum);
   reg_table[wid].erase(regnum);
 }
 
@@ -83,6 +92,11 @@ const bool Scoreboard::islongop(unsigned warp_id, unsigned regnum) {
 void Scoreboard::reserveRegisters(const class warp_inst_t* inst) {
   for (unsigned r = 0; r < MAX_OUTPUT_VALUES; r++) {
     if (inst->out[r] > 0) {
+      pending_reg_owner_t owner;
+      owner.pc = inst->pc;
+      owner.op = (unsigned)inst->op;
+      owner.space_type = (unsigned)inst->space.get_type();
+      reg_owner_table[inst->warp_id()][inst->out[r]] = owner;
       reserveRegister(inst->warp_id(), inst->out[r]);
       SHADER_DPRINTF(SCOREBOARD, "Reserved register - warp:%d, reg: %d\n",
                      inst->warp_id(), inst->out[r]);
@@ -149,6 +163,183 @@ bool Scoreboard::checkCollision(unsigned wid, const class inst_t* inst) const {
   return false;
 }
 
+unsigned Scoreboard::numCollisions(unsigned wid,
+                                  const class inst_t* inst) const {
+  if (wid >= reg_table.size() || inst == NULL) return 0;
+
+  std::set<int> inst_regs;
+  for (unsigned iii = 0; iii < inst->outcount; iii++) inst_regs.insert(inst->out[iii]);
+  for (unsigned jjj = 0; jjj < inst->incount; jjj++) inst_regs.insert(inst->in[jjj]);
+  if (inst->pred > 0) inst_regs.insert(inst->pred);
+  if (inst->ar1 > 0) inst_regs.insert(inst->ar1);
+  if (inst->ar2 > 0) inst_regs.insert(inst->ar2);
+
+  unsigned collisions = 0;
+  for (std::set<int>::const_iterator it = inst_regs.begin(); it != inst_regs.end(); ++it)
+    if (reg_table[wid].find(*it) != reg_table[wid].end()) collisions++;
+  return collisions;
+}
+
+void Scoreboard::dumpCollisionRegs(FILE *fout, unsigned wid,
+                                   const class inst_t* inst,
+                                   unsigned max_regs) const {
+  if (wid >= reg_table.size() || inst == NULL) {
+    fprintf(fout, "sb_collision_regs=invalid\n");
+    return;
+  }
+
+  std::set<int> inst_regs;
+  for (unsigned iii = 0; iii < inst->outcount; iii++) inst_regs.insert(inst->out[iii]);
+  for (unsigned jjj = 0; jjj < inst->incount; jjj++) inst_regs.insert(inst->in[jjj]);
+  if (inst->pred > 0) inst_regs.insert(inst->pred);
+  if (inst->ar1 > 0) inst_regs.insert(inst->ar1);
+  if (inst->ar2 > 0) inst_regs.insert(inst->ar2);
+
+  unsigned collision_count = 0;
+  for (std::set<int>::const_iterator it = inst_regs.begin(); it != inst_regs.end(); ++it)
+    if (reg_table[wid].find(*it) != reg_table[wid].end()) collision_count++;
+
+  fprintf(fout, "sb_collision_regs=%u", collision_count);
+  if (collision_count == 0) {
+    fprintf(fout, "\n");
+    return;
+  }
+
+  fprintf(fout, " {");
+  unsigned printed = 0;
+  for (std::set<int>::const_iterator it = inst_regs.begin();
+       it != inst_regs.end() && printed < max_regs; ++it) {
+    if (reg_table[wid].find(*it) != reg_table[wid].end()) {
+      fprintf(fout, "%s%d", (printed > 0) ? "," : "", *it);
+      printed++;
+    }
+  }
+  if (collision_count > max_regs) fprintf(fout, ",...");
+  fprintf(fout, "}\n");
+}
+
 bool Scoreboard::pendingWrites(unsigned wid) const {
   return !reg_table[wid].empty();
+}
+
+unsigned Scoreboard::numPendingWrites(unsigned wid) const {
+  if (wid >= reg_table.size()) return 0;
+  return reg_table[wid].size();
+}
+
+void Scoreboard::dumpWarpPendingWrites(FILE *fout, unsigned wid,
+                                       unsigned max_regs) const {
+  if (wid >= reg_table.size()) {
+    fprintf(fout, "sb_pending_regs=invalid\n");
+    return;
+  }
+
+  const std::set<unsigned> &regs = reg_table[wid];
+  fprintf(fout, "sb_pending_regs=%zu", regs.size());
+  if (regs.empty()) {
+    fprintf(fout, "\n");
+    return;
+  }
+
+  fprintf(fout, " {");
+  unsigned printed = 0;
+  for (std::set<unsigned>::const_iterator it = regs.begin();
+       it != regs.end() && printed < max_regs; ++it, ++printed) {
+    fprintf(fout, "%s%u", (printed > 0) ? "," : "", *it);
+  }
+  if (regs.size() > max_regs) fprintf(fout, ",...");
+  fprintf(fout, "}\n");
+}
+
+void Scoreboard::dumpWarpPendingOwners(FILE *fout, unsigned wid,
+                                       unsigned max_regs) const {
+  if (wid >= reg_table.size() || wid >= reg_owner_table.size()) {
+    fprintf(fout, "sb_pending_owner=invalid\n");
+    return;
+  }
+
+  const std::set<unsigned> &regs = reg_table[wid];
+  fprintf(fout, "sb_pending_owner=%zu", regs.size());
+  if (regs.empty()) {
+    fprintf(fout, "\n");
+    return;
+  }
+
+  fprintf(fout, " {");
+  unsigned printed = 0;
+  for (std::set<unsigned>::const_iterator it = regs.begin();
+       it != regs.end() && printed < max_regs; ++it, ++printed) {
+    std::map<unsigned, pending_reg_owner_t>::const_iterator owner_it =
+        reg_owner_table[wid].find(*it);
+    if (owner_it != reg_owner_table[wid].end()) {
+      fprintf(fout, "%s%u(pc=0x%llx,op=%u,space=%u)", (printed > 0) ? "," : "", *it,
+              (unsigned long long)owner_it->second.pc, owner_it->second.op,
+              owner_it->second.space_type);
+    } else {
+      fprintf(fout, "%s%u(pc=?,op=?)", (printed > 0) ? "," : "", *it);
+    }
+  }
+  if (regs.size() > max_regs) fprintf(fout, ",...");
+  fprintf(fout, "}\n");
+}
+
+void Scoreboard::recordDebugEvent(unsigned wid, unsigned regnum,
+                                  const char *action) {
+  if (wid >= reg_debug_history.size()) return;
+
+  pending_reg_debug_event_t event;
+  event.cycle = 0;
+  if (m_gpu != NULL) {
+    event.cycle = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  }
+  event.regnum = regnum;
+  event.pc = (address_type)-1;
+  event.op = (unsigned)-1;
+  event.space_type = (unsigned)-1;
+  event.action = action;
+
+  if (wid < reg_owner_table.size()) {
+    std::map<unsigned, pending_reg_owner_t>::const_iterator owner_it =
+        reg_owner_table[wid].find(regnum);
+    if (owner_it != reg_owner_table[wid].end()) {
+      event.pc = owner_it->second.pc;
+      event.op = owner_it->second.op;
+      event.space_type = owner_it->second.space_type;
+    }
+  }
+
+  std::deque<pending_reg_debug_event_t> &history = reg_debug_history[wid];
+  const unsigned kMaxHistory = 24;
+  if (history.size() >= kMaxHistory) history.pop_front();
+  history.push_back(event);
+}
+
+void Scoreboard::dumpWarpDebugHistory(FILE *fout, unsigned wid,
+                                      unsigned max_events) const {
+  if (wid >= reg_debug_history.size()) {
+    fprintf(fout, "sb_history=invalid\n");
+    return;
+  }
+
+  const std::deque<pending_reg_debug_event_t> &history = reg_debug_history[wid];
+  fprintf(fout, "sb_history=%zu", history.size());
+  if (history.empty()) {
+    fprintf(fout, "\n");
+    return;
+  }
+
+  const unsigned total = history.size();
+  const unsigned start = (total > max_events) ? (total - max_events) : 0;
+  fprintf(fout, " [");
+  unsigned printed = 0;
+  for (unsigned i = start; i < total; ++i, ++printed) {
+    const pending_reg_debug_event_t &event = history[i];
+    fprintf(fout, "%s@%llu:%s:r%u", (printed > 0) ? ", " : "",
+            event.cycle, event.action, event.regnum);
+    if (event.pc != (address_type)-1) {
+      fprintf(fout, ":pc=0x%llx:op=%u:space=%u",
+              (unsigned long long)event.pc, event.op, event.space_type);
+    }
+  }
+  fprintf(fout, "]\n");
 }
