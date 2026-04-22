@@ -647,6 +647,24 @@ void shader_core_stats::print(FILE *fout) const {
   }
   fprintf(fout, "--------------------------------------------------------\n");
 
+  fprintf(fout, "\n--- Unique VPN Strides per Warp Inst (LatPC Fig 8) ---\n");
+  unsigned long long stride_sample_count = 0;
+  unsigned long long stride_weighted_sum = 0;
+  for (auto const &[stride_count, sample_count] :
+       m_unique_vpn_strides_per_warp_inst_dist) {
+    fprintf(fout, "UniqueStrides[%u]: %llu\n", stride_count, sample_count);
+    stride_sample_count += sample_count;
+    stride_weighted_sum +=
+        (unsigned long long)stride_count * (unsigned long long)sample_count;
+  }
+  if (stride_sample_count > 0) {
+    double avg_unique_strides =
+        (double)stride_weighted_sum / (double)stride_sample_count;
+    fprintf(fout, "UniqueStrideAvg: %.4f\n", avg_unique_strides);
+  }
+  fprintf(fout,
+          "--------------------------------------------------------\n");
+
   fprintf(fout, "gpgpu_n_shmem_bkconflict = %d\n", gpgpu_n_shmem_bkconflict);
   fprintf(fout, "gpgpu_n_l1cache_bkconflict = %d\n",
           gpgpu_n_l1cache_bkconflict);
@@ -745,42 +763,6 @@ void shader_core_stats::print(FILE *fout) const {
     fprintf(fout, "WS%d:%d\t", i, dual_issue_nums[i]);
   fprintf(fout, "\n");
 
-  // TLB Statistics
-  if (m_num_tlb_accesses) {
-    unsigned total_accesses = 0;
-    unsigned total_hits = 0;
-    unsigned total_misses = 0;
-    unsigned total_stalls = 0;
-
-    for (unsigned i = 0; i < m_config->num_shader(); i++) {
-      total_accesses += m_num_tlb_accesses[i];
-      total_hits += m_num_tlb_hits[i];
-      if (m_num_tlb_misses) total_misses += m_num_tlb_misses[i];
-      if (m_num_tlb_stalls) total_stalls += m_num_tlb_stalls[i];
-    }
-
-    if (total_accesses > 0) {
-      if (!m_current_kernel_uid.empty()) {
-        fprintf(fout,
-                "\n============= L1 Data TLB Statistics for kernel-%s "
-                "=============\n",
-                m_current_kernel_uid.c_str());
-      } else {
-        fprintf(fout, "\n============= L1 Data TLB Statistics =============\n");
-      }
-      fprintf(fout, "gpgpu_n_tlb_accesses = %u\n", total_accesses);
-      fprintf(fout, "gpgpu_n_tlb_hits = %u\n", total_hits);
-      fprintf(fout, "gpgpu_n_tlb_misses = %u\n", total_misses);
-      float tlb_hit_rate = (float)total_hits / (float)total_accesses;
-      float tlb_miss_rate = (float)total_misses / (float)total_accesses;
-      fprintf(fout, "gpgpu_n_tlb_hit_rate = %.4f (%.2f%%)\n", tlb_hit_rate,
-              tlb_hit_rate * 100.0f);
-      fprintf(fout, "gpgpu_n_tlb_miss_rate = %.4f (%.2f%%)\n", tlb_miss_rate,
-              tlb_miss_rate * 100.0f);
-      fprintf(fout, "gpgpu_n_tlb_stall_cycles = %u\n", total_stalls);
-      fprintf(fout, "==================================================\n");
-    }
-  }
 
   // Warp memory instruction address translation histogram
   {
@@ -828,6 +810,44 @@ void shader_core_stats::print(FILE *fout) const {
           "===============================================================\n");
     }
   }
+  
+  // TLB Statistics
+  if (m_num_tlb_accesses) {
+    unsigned total_accesses = 0;
+    unsigned total_hits = 0;
+    unsigned total_misses = 0;
+    unsigned total_stalls = 0;
+
+    for (unsigned i = 0; i < m_config->num_shader(); i++) {
+      total_accesses += m_num_tlb_accesses[i];
+      total_hits += m_num_tlb_hits[i];
+      if (m_num_tlb_misses) total_misses += m_num_tlb_misses[i];
+      if (m_num_tlb_stalls) total_stalls += m_num_tlb_stalls[i];
+    }
+
+    if (total_accesses > 0) {
+      if (!m_current_kernel_uid.empty()) {
+        fprintf(fout,
+                "\n============= L1 Data TLB Statistics for kernel-%s =============\n",
+                m_current_kernel_uid.c_str());
+      } else {
+        fprintf(fout, "\n============= L1 Data TLB Statistics =============\n");
+      }
+      fprintf(fout, "gpgpu_n_tlb_accesses = %u\n", total_accesses);
+      fprintf(fout, "gpgpu_n_tlb_hits = %u\n", total_hits);
+      fprintf(fout, "gpgpu_n_tlb_misses = %u\n", total_misses);
+      float tlb_hit_rate = (float)total_hits / (float)total_accesses;
+      float tlb_miss_rate = (float)total_misses / (float)total_accesses;
+      fprintf(fout, "gpgpu_n_tlb_hit_rate = %.4f (%.2f%%)\n", tlb_hit_rate,
+              tlb_hit_rate * 100.0f);
+      fprintf(fout, "gpgpu_n_tlb_miss_rate = %.4f (%.2f%%)\n", tlb_miss_rate,
+              tlb_miss_rate * 100.0f);
+      fprintf(fout, "gpgpu_n_tlb_stall_cycles = %u\n", total_stalls);
+      fprintf(fout, "=====================================================\n");
+    }
+  }
+
+  
 
   size_t unique_vpns_4kb = get_unique_tlb_vpn_4kb_count();
   if (unique_vpns_4kb > 0) {
@@ -861,11 +881,16 @@ void shader_core_stats::print_translation_latency_breakdown(FILE *fout) const {
   unsigned long long total_l2_tlb_port_busy_cycles = 0;
   unsigned long long total_l1_tlb_mshr_fail_cycles = 0;
   unsigned long long total_l2_tlb_mshr_fail_cycles = 0;
+  unsigned long long total_tlb_accesses = 0;
+  unsigned long long total_tlb_misses = 0;
 
   if (m_num_tlb_accesses) {
-    unsigned total_accesses = 0;
+    total_tlb_accesses = 0;
+    total_tlb_misses = 0;
     for (unsigned i = 0; i < m_config->num_shader(); i++) {
-      total_accesses += m_num_tlb_accesses[i];
+      total_tlb_accesses += m_num_tlb_accesses[i];
+      if (m_num_tlb_misses)
+        total_tlb_misses += m_num_tlb_misses[i];
       if (m_num_tlb_page_walk_service_cycles)
         total_page_walk_service_cycles += m_num_tlb_page_walk_service_cycles[i];
       if (m_num_tlb_page_walk_queue_cycles)
@@ -892,7 +917,7 @@ void shader_core_stats::print_translation_latency_breakdown(FILE *fout) const {
       if (m_num_l2_tlb_mshr_fail_cycles)
         total_l2_tlb_mshr_fail_cycles += m_num_l2_tlb_mshr_fail_cycles[i];
     }
-    if (total_accesses > 0) {
+    if (total_tlb_accesses > 0) {
       has_global_translation_latency_breakdown = true;
     }
   }
@@ -902,7 +927,7 @@ void shader_core_stats::print_translation_latency_breakdown(FILE *fout) const {
   }
 
   fprintf(fout,
-          "\n============= Address Translation Latency Breakdown =============\n");
+          "\n============= Address Translation Latency Breakdown =================\n");
   fprintf(fout, "gpgpu_n_total_page_walk_service_cycles = %llu\n",
           total_page_walk_service_cycles);
   fprintf(fout, "gpgpu_n_total_page_walk_queue_cycles = %llu\n",
@@ -953,6 +978,18 @@ void shader_core_stats::print_translation_latency_breakdown(FILE *fout) const {
     fprintf(fout, "gpgpu_n_tlb_reservation_pct = %.4f\n",
             (double)total_tlb_reservation_cycles_sum /
                 (double)total_translation_candidates * 100.0);
+
+    if (total_tlb_accesses > 0) {
+      fprintf(fout, "gpgpu_n_avg_addr_translation_latency_cycles = %.4f\n",
+              (double)total_translation_candidates /
+                  (double)total_tlb_accesses);
+    }
+    if (total_tlb_misses > 0) {
+      fprintf(fout,
+              "gpgpu_n_avg_addr_translation_latency_cycles_per_miss = %.4f\n",
+              (double)total_translation_candidates /
+                  (double)total_tlb_misses);
+    }
   }
   fprintf(fout,"=================================================================\n");
 }
@@ -1276,7 +1313,9 @@ void exec_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
     if (!inst.accessq_empty()) {
       unsigned page_size_bytes = get_translation_page_size_bytes();
       unsigned unique_pages = inst.count_unique_pages(page_size_bytes);
+      unsigned unique_strides = inst.count_unique_vpn_strides(page_size_bytes);
       inc_tlb_translations(unique_pages);
+      inc_tlb_unique_vpn_strides(unique_strides);
     }
   }
 }
@@ -2113,6 +2152,17 @@ void ldst_unit::print_tlb_stats(FILE *fp) {
   }
 }
 
+void ldst_unit::print_tlb_deadlock_debug(FILE *fp) {
+  if (m_L1D_TLB) {
+    fprintf(fp, "\n--- L1 Data TLB Deadlock Debug (4KB pages) ---\n");
+    m_L1D_TLB->deadlock_debug_dump(fp);
+  }
+  if (m_L1D_TLB_2MB) {
+    fprintf(fp, "\n--- L1 Data TLB Deadlock Debug (2MB pages) ---\n");
+    m_L1D_TLB_2MB->deadlock_debug_dump(fp);
+  }
+}
+
 tlb_tag_array *ldst_unit::get_active_data_tlb(new_addr_type vaddr) const {
   if (m_L1D_TLB == NULL) {
     return m_L1D_TLB_2MB;
@@ -2511,9 +2561,16 @@ void ldst_unit::L1_latency_queue_cycle() {
                 unsigned still_pending =
                     --m_pending_writes[mf_next->get_inst().warp_id()]
                                       [mf_next->get_inst().out[r]];
+                record_pending_write_debug_event(
+                    mf_next->get_inst().warp_id(), mf_next->get_inst().out[r],
+                    still_pending, mf_next->get_inst(), "l1_hit_dec");
                 if (!still_pending) {
                   m_pending_writes[mf_next->get_inst().warp_id()].erase(
                       mf_next->get_inst().out[r]);
+                  record_pending_write_debug_event(
+                      mf_next->get_inst().warp_id(),
+                      mf_next->get_inst().out[r], 0, mf_next->get_inst(),
+                      "l1_hit_release");
                   m_scoreboard->releaseRegister(mf_next->get_inst().warp_id(),
                                                 mf_next->get_inst().out[r]);
                   m_core->warp_inst_complete(mf_next->get_inst());
@@ -2682,10 +2739,68 @@ bool ldst_unit::response_buffer_full() const {
   return m_response_fifo.size() >= m_config->ldst_unit_response_queue_size;
 }
 
+size_t ldst_unit::response_fifo_size() const { return m_response_fifo.size(); }
+
+unsigned ldst_unit::pending_write_register_count(unsigned warp_id) const {
+  std::map<unsigned, std::map<unsigned, unsigned> >::const_iterator w =
+      m_pending_writes.find(warp_id);
+  if (w == m_pending_writes.end()) return 0;
+  return w->second.size();
+}
+
+unsigned ldst_unit::pending_write_txn_count(unsigned warp_id) const {
+  std::map<unsigned, std::map<unsigned, unsigned> >::const_iterator w =
+      m_pending_writes.find(warp_id);
+  if (w == m_pending_writes.end()) return 0;
+
+  unsigned total = 0;
+  for (std::map<unsigned, unsigned>::const_iterator r = w->second.begin();
+       r != w->second.end(); ++r) {
+    total += r->second;
+  }
+  return total;
+}
+
+void ldst_unit::dump_pending_writes_for_warp(FILE *fout, unsigned warp_id,
+                                             unsigned max_regs) const {
+  std::map<unsigned, std::map<unsigned, unsigned> >::const_iterator w =
+      m_pending_writes.find(warp_id);
+  if (w == m_pending_writes.end() || w->second.empty()) {
+    fprintf(fout, "ldst_pending_regs=0 txns=0\n");
+    return;
+  }
+
+  unsigned total = 0;
+  for (std::map<unsigned, unsigned>::const_iterator r = w->second.begin();
+       r != w->second.end(); ++r) {
+    total += r->second;
+  }
+
+  fprintf(fout, "ldst_pending_regs=%zu txns=%u {", w->second.size(), total);
+  unsigned printed = 0;
+  for (std::map<unsigned, unsigned>::const_iterator r = w->second.begin();
+       r != w->second.end() && printed < max_regs; ++r, ++printed) {
+    fprintf(fout, "%s%u(%u)", (printed > 0) ? "," : "", r->first, r->second);
+  }
+  if (w->second.size() > max_regs) fprintf(fout, ",...");
+  fprintf(fout, "}\n");
+}
+
 void ldst_unit::fill(mem_fetch *mf) {
   mf->set_status(
       IN_SHADER_LDST_RESPONSE_FIFO,
       m_core->get_gpu()->gpu_sim_cycle + m_core->get_gpu()->gpu_tot_sim_cycle);
+  if (mf->get_inst().is_load()) {
+    for (unsigned r = 0; r < MAX_OUTPUT_VALUES; ++r) {
+      const unsigned reg_id = mf->get_inst().out[r];
+      if (reg_id > 0) {
+        record_pending_write_debug_event(
+            mf->get_inst().warp_id(), reg_id,
+            pending_write_txn_count(mf->get_inst().warp_id()), mf->get_inst(),
+            "resp_enqueue");
+      }
+    }
+  }
   m_response_fifo.push_back(mf);
 }
 
@@ -2971,6 +3086,7 @@ void ldst_unit::init(mem_fetch_interface *icnt,
   m_next_global = NULL;
   m_last_inst_gpu_sim_cycle = 0;
   m_last_inst_gpu_tot_sim_cycle = 0;
+  m_pending_write_debug_history.resize(m_config->max_warps_per_shader);
 }
 
 ldst_unit::ldst_unit(mem_fetch_interface *icnt,
@@ -3006,10 +3122,12 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
     snprintf(TLB_name, STRSIZE, "L1D_TLB_4KB_%03d", m_sid);
     m_L1D_TLB =
         new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_config, m_sid, m_stats);
+    m_L1D_TLB->set_dead_entry_stats_enabled(m_config->m_enable_dead_entry_stats);
     // Set page walk configuration if enabled
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB->set_page_walk_config(m_config->m_page_walk_config);
     }
+    m_L1D_TLB->set_latpc_config(m_config->m_latpc_config);
     m_L1D_TLB->set_page_fault_latencies(m_config->m_page_fault_latency_4kb,
                                         m_config->m_page_fault_latency_2mb);
   } else {
@@ -3022,10 +3140,12 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
     snprintf(TLB_name, STRSIZE, "L1D_TLB_2MB_%03d", m_sid);
     m_L1D_TLB_2MB = new tlb_tag_array(TLB_name, m_config->m_L1D_TLB_2MB_config,
                                       m_sid, m_stats);
+    m_L1D_TLB_2MB->set_dead_entry_stats_enabled(m_config->m_enable_dead_entry_stats);
     // Set page walk configuration if enabled
     if (m_config->m_page_walk_config.is_enabled()) {
       m_L1D_TLB_2MB->set_page_walk_config(m_config->m_page_walk_config);
     }
+    m_L1D_TLB_2MB->set_latpc_config(m_config->m_latpc_config);
     m_L1D_TLB_2MB->set_page_fault_latencies(m_config->m_page_fault_latency_4kb,
                                             m_config->m_page_fault_latency_2mb);
   } else {
@@ -3061,6 +3181,9 @@ void ldst_unit::issue(register_set &reg_set) {
       unsigned reg_id = inst->out[r];
       if (reg_id > 0) {
         m_pending_writes[warp_id][reg_id] += n_accesses;
+        record_pending_write_debug_event(warp_id, reg_id,
+                                         m_pending_writes[warp_id][reg_id],
+                                         *inst, "issue_inc");
       }
     }
     if (inst->m_is_ldgsts) {
@@ -3086,8 +3209,14 @@ void ldst_unit::writeback() {
             assert(m_pending_writes[m_next_wb.warp_id()][m_next_wb.out[r]] > 0);
             unsigned still_pending =
                 --m_pending_writes[m_next_wb.warp_id()][m_next_wb.out[r]];
+            record_pending_write_debug_event(m_next_wb.warp_id(),
+                                             m_next_wb.out[r], still_pending,
+                                             m_next_wb, "wb_dec");
             if (!still_pending) {
               m_pending_writes[m_next_wb.warp_id()].erase(m_next_wb.out[r]);
+              record_pending_write_debug_event(m_next_wb.warp_id(),
+                                               m_next_wb.out[r], 0, m_next_wb,
+                                               "wb_release");
               m_scoreboard->releaseRegister(m_next_wb.warp_id(),
                                             m_next_wb.out[r]);
               insn_completed = true;
@@ -3267,11 +3396,33 @@ void ldst_unit::cycle() {
             mf->set_status(IN_SHADER_FETCHED,
                            m_core->get_gpu()->gpu_sim_cycle +
                                m_core->get_gpu()->gpu_tot_sim_cycle);
+            if (mf->get_inst().is_load()) {
+              for (unsigned r = 0; r < MAX_OUTPUT_VALUES; ++r) {
+                const unsigned reg_id = mf->get_inst().out[r];
+                if (reg_id > 0) {
+                  record_pending_write_debug_event(
+                      mf->get_inst().warp_id(), reg_id,
+                      pending_write_txn_count(mf->get_inst().warp_id()),
+                      mf->get_inst(), "resp_to_global");
+                }
+              }
+            }
             m_response_fifo.pop_front();
             m_next_global = mf;
           }
         } else {
           if (m_L1D->fill_port_free()) {
+            if (mf->get_inst().is_load()) {
+              for (unsigned r = 0; r < MAX_OUTPUT_VALUES; ++r) {
+                const unsigned reg_id = mf->get_inst().out[r];
+                if (reg_id > 0) {
+                  record_pending_write_debug_event(
+                      mf->get_inst().warp_id(), reg_id,
+                      pending_write_txn_count(mf->get_inst().warp_id()),
+                      mf->get_inst(), "resp_to_l1d");
+                }
+              }
+            }
             m_L1D->fill(mf, m_core->get_gpu()->gpu_sim_cycle +
                                 m_core->get_gpu()->gpu_tot_sim_cycle);
             m_response_fifo.pop_front();
@@ -3337,8 +3488,12 @@ void ldst_unit::cycle() {
                 pending_requests = true;
                 break;
               } else {
-                // this instruction is done already
+                // no responses remain for this destination register
                 m_pending_writes[warp_id].erase(reg_id);
+                record_pending_write_debug_event(warp_id, reg_id, 0,
+                                                 *m_dispatch_reg,
+                                                 "dispatch_release");
+                m_scoreboard->releaseRegister(warp_id, reg_id);
               }
             }
           }
@@ -3349,7 +3504,6 @@ void ldst_unit::cycle() {
 
           // release LDGSTS
           if (m_dispatch_reg->m_is_ldgsts) {
-            // m_pending_ldgsts[m_dispatch_reg->warp_id()][m_dispatch_reg->pc][m_dispatch_reg->get_addr(0)]--;
             if (m_pending_ldgsts[m_dispatch_reg->warp_id()][m_dispatch_reg->pc]
                                 [m_dispatch_reg->get_addr(0)] == 0) {
               m_core->unset_depbar(*m_dispatch_reg);
@@ -3366,6 +3520,57 @@ void ldst_unit::cycle() {
       m_dispatch_reg->clear();
     }
   }
+}
+
+void ldst_unit::record_pending_write_debug_event(unsigned warp_id,
+                                                 unsigned regnum,
+                                                 unsigned count,
+                                                 const warp_inst_t &inst,
+                                                 const char *action) {
+  if (warp_id >= m_pending_write_debug_history.size()) return;
+
+  pending_write_debug_event_t event;
+  event.cycle =
+      m_core->get_gpu()->gpu_sim_cycle + m_core->get_gpu()->gpu_tot_sim_cycle;
+  event.pc = inst.pc;
+  event.regnum = regnum;
+  event.count = count;
+  event.action = action;
+
+  std::deque<pending_write_debug_event_t> &history =
+      m_pending_write_debug_history[warp_id];
+  const unsigned kMaxHistory = 32;
+  if (history.size() >= kMaxHistory) history.pop_front();
+  history.push_back(event);
+}
+
+void ldst_unit::dump_pending_write_history_for_warp(FILE *fout,
+                                                    unsigned warp_id,
+                                                    unsigned max_events) const {
+  if (warp_id >= m_pending_write_debug_history.size()) {
+    fprintf(fout, "ldst_history=invalid\n");
+    return;
+  }
+
+  const std::deque<pending_write_debug_event_t> &history =
+      m_pending_write_debug_history[warp_id];
+  fprintf(fout, "ldst_history=%zu", history.size());
+  if (history.empty()) {
+    fprintf(fout, "\n");
+    return;
+  }
+
+  const unsigned total = history.size();
+  const unsigned start = (total > max_events) ? (total - max_events) : 0;
+  fprintf(fout, " [");
+  unsigned printed = 0;
+  for (unsigned i = start; i < total; ++i, ++printed) {
+    const pending_write_debug_event_t &event = history[i];
+    fprintf(fout, "%s@%llu:%s:r%u:c%u:pc=0x%llx",
+            (printed > 0) ? ", " : "", event.cycle, event.action,
+            event.regnum, event.count, (unsigned long long)event.pc);
+  }
+  fprintf(fout, "]\n");
 }
 
 void shader_core_ctx::register_cta_thread_exit(unsigned cta_num,
@@ -3804,6 +4009,55 @@ void ldst_unit::print(FILE *fout) const {
   m_L1C->display_state(fout);
   m_L1T->display_state(fout);
   if (!m_config->m_L1D_config.disabled()) m_L1D->display_state(fout);
+  if (m_config->m_L1D_config.l1_latency > 0) {
+    fprintf(fout, "L1D latency queue state:\n");
+    for (unsigned bank = 0; bank < l1_latency_queue.size(); ++bank) {
+      bool printed_bank = false;
+      for (unsigned stage = 0; stage < l1_latency_queue[bank].size(); ++stage) {
+        const mem_fetch *queued = l1_latency_queue[bank][stage];
+        if (!queued) continue;
+        if (!printed_bank) {
+          fprintf(fout, "  bank %u:\n", bank);
+          printed_bank = true;
+        }
+        fprintf(fout, "    stage %u: ", stage);
+        queued->print(fout);
+        if (stage == 0) {
+          const mem_fetch *debug_mf = queued;
+          new_addr_type debug_addr = debug_mf->get_addr();
+          tlb_tag_array *debug_tlb = get_active_data_tlb(debug_addr);
+          enum tlb_request_status tlb_status = TLB_HIT;
+          bool cache_probe_valid = false;
+          enum cache_request_status cache_status = RESERVATION_FAIL;
+          if (debug_tlb != NULL) {
+            tlb_status = debug_tlb->probe(debug_addr);
+            if (tlb_status == TLB_HIT) {
+              debug_addr = debug_tlb->translate(debug_addr);
+              cache_status =
+                  m_L1D->debug_probe(debug_addr, const_cast<mem_fetch *>(debug_mf));
+              cache_probe_valid = true;
+            }
+          } else if (m_L1D != NULL) {
+            cache_status =
+                m_L1D->debug_probe(debug_addr, const_cast<mem_fetch *>(debug_mf));
+            cache_probe_valid = true;
+          }
+          fprintf(fout,
+                  "             head_debug: tlb_probe=%s cache_probe=%s data_port_free=%d access_ready=%d fill_port_free=%d\n",
+                  tlb_request_status_str(tlb_status),
+                  cache_probe_valid ? cache_request_status_str(cache_status)
+                                    : "N/A",
+                  m_L1D ? (int)m_L1D->data_port_free() : -1,
+                  m_L1D ? (int)m_L1D->access_ready() : -1,
+                  m_L1D ? (int)m_L1D->fill_port_free() : -1);
+          if (debug_tlb != NULL) {
+            debug_tlb->debug_dump_request_state(
+                fout, debug_mf->get_addr(), const_cast<mem_fetch *>(debug_mf));
+          }
+        }
+      }
+    }
+  }
   fprintf(fout, "LD/ST response FIFO (occupancy = %zu):\n",
           m_response_fifo.size());
   for (std::list<mem_fetch *>::const_iterator i = m_response_fifo.begin();
@@ -3943,8 +4197,10 @@ void shader_core_ctx::print_warp_stall_reasons(FILE *fout,
     const bool ibuf_empty = w->ibuffer_empty();
 
     bool scoreboard_raw = false;
-    if (!ibuf_empty && w->ibuffer_next_valid()) {
-      const warp_inst_t *next_inst = w->ibuffer_next_inst();
+    const warp_inst_t *next_inst = NULL;
+    const bool ibuf_next_valid = (!ibuf_empty && w->ibuffer_next_valid());
+    if (ibuf_next_valid) {
+      next_inst = w->ibuffer_next_inst();
       if (next_inst != NULL) {
         scoreboard_raw = m_scoreboard->checkCollision(wid, next_inst);
       }
@@ -3997,6 +4253,46 @@ void shader_core_ctx::print_warp_stall_reasons(FILE *fout,
               barrier_wait ? 1 : 0, w->get_membar() ? 1 : 0,
               atomic_wait ? 1 : 0, ldgsts_wait ? 1 : 0,
               imiss_pending ? 1 : 0);
+
+      if (pending_writes || scoreboard_raw) {
+        const unsigned kMaxPendingRegs = 8;
+        fprintf(fout,
+                "      pending_debug: sb_regs=%u ldst_regs=%u ldst_txns=%u "
+                "ldst_resp_fifo=%zu\n",
+                m_scoreboard->numPendingWrites(wid),
+                m_ldst_unit->pending_write_register_count(wid),
+                m_ldst_unit->pending_write_txn_count(wid),
+                m_ldst_unit->response_fifo_size());
+        if (ibuf_next_valid && next_inst != NULL) {
+          fprintf(fout,
+                  "      pending_debug: next_inst pc=0x%llx op=%u in=%u "
+                  "out=%u coll=%u\n",
+                  (unsigned long long)next_inst->pc, (unsigned)next_inst->op,
+                  next_inst->incount, next_inst->outcount,
+                  m_scoreboard->numCollisions(wid, next_inst));
+        } else {
+          fprintf(fout,
+                  "      pending_debug: next_inst unavailable "
+                  "(ibuf_empty=%u next_valid=%u)\n",
+                  ibuf_empty ? 1 : 0, ibuf_next_valid ? 1 : 0);
+        }
+        fprintf(fout, "      pending_debug: ");
+        m_scoreboard->dumpWarpPendingWrites(fout, wid, kMaxPendingRegs);
+        fprintf(fout, "      pending_debug: ");
+        m_scoreboard->dumpWarpPendingOwners(fout, wid, kMaxPendingRegs);
+        if (scoreboard_raw && next_inst != NULL) {
+          fprintf(fout, "      pending_debug: ");
+          m_scoreboard->dumpCollisionRegs(fout, wid, next_inst,
+                                          kMaxPendingRegs);
+        }
+        fprintf(fout, "      pending_debug: ");
+        m_ldst_unit->dump_pending_writes_for_warp(fout, wid, kMaxPendingRegs);
+        fprintf(fout, "      pending_debug: ");
+        m_scoreboard->dumpWarpDebugHistory(fout, wid, 8);
+        fprintf(fout, "      pending_debug: ");
+        m_ldst_unit->dump_pending_write_history_for_warp(fout, wid, 10);
+      }
+
       printed++;
     }
   }
@@ -4010,6 +4306,17 @@ void shader_core_ctx::print_warp_stall_reasons(FILE *fout,
           reason_atomic, reason_ldgsts, reason_imiss, reason_functional_done,
           reason_ibuffer_empty, reason_scoreboard_raw, reason_pending_writes,
           reason_other);
+
+  if (reason_scoreboard_raw > 0) {
+    fprintf(fout, "    mem_stage_debug: ID_OC_MEM\n      ");
+    print_stage(ID_OC_MEM, fout);
+    fprintf(fout, "    mem_stage_debug: OC_EX_MEM\n      ");
+    print_stage(OC_EX_MEM, fout);
+    fprintf(fout, "    mem_stage_debug: operand_collector\n");
+    m_operand_collector.dump(fout);
+    fprintf(fout, "    mem_stage_debug: ldst_unit\n");
+    m_ldst_unit->print(fout);
+  }
 }
 
 unsigned int shader_core_config::max_cta(const kernel_info_t &k) const {
@@ -4375,8 +4682,13 @@ void barrier_set_t::warp_reaches_barrier(unsigned cta_id, unsigned warp_id,
       }
     }
   } else {
-    // TODO: check on the hardware if the count should include warp that exited
-    if ((at_barrier.count() * m_warp_size) == bar_count) {
+    const unsigned threads_at_barrier = at_barrier.count() * m_warp_size;
+    const unsigned active_threads = active.count() * m_warp_size;
+    // Counted barriers can become unreachable when some warps in the CTA have
+    // already exited. In that case, release once all remaining active warps
+    // have reached this barrier.
+    if (threads_at_barrier >= bar_count ||
+        (active_threads < bar_count && at_barrier == active)) {
       // required number of warps have reached barrier, so release waiting
       // warps...
       m_bar_id_to_warps[bar_id] &= ~at_barrier;
@@ -4552,6 +4864,10 @@ void shader_core_ctx::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
 
 void shader_core_ctx::print_tlb_stats(FILE *fp) {
   m_ldst_unit->print_tlb_stats(fp);
+}
+
+void shader_core_ctx::print_tlb_deadlock_debug(FILE *fp) {
+  m_ldst_unit->print_tlb_deadlock_debug(fp);
 }
 
 void shader_core_ctx::get_cache_stats(cache_stats &cs) {
@@ -5412,6 +5728,18 @@ bool simt_core_cluster::print_tlb_stats_for_sid(FILE *fp, unsigned sid) const {
     return false;
 
   m_core[cid]->print_tlb_stats(fp);
+  return true;
+}
+
+bool simt_core_cluster::print_tlb_deadlock_debug_for_sid(FILE *fp,
+                                                         unsigned sid) const {
+  if (m_config->sid_to_cluster(sid) != m_cluster_id) return false;
+
+  unsigned cid = m_config->sid_to_cid(sid);
+  if (cid >= m_config->n_simt_cores_per_cluster || m_core[cid] == NULL)
+    return false;
+
+  m_core[cid]->print_tlb_deadlock_debug(fp);
   return true;
 }
 

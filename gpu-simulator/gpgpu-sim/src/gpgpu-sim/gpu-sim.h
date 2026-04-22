@@ -215,6 +215,7 @@ class memory_config {
  public:
   memory_config(gpgpu_context *ctx) {
     m_valid = false;
+    enable_dram_verbose_stats = true;
     gpgpu_dram_timing_opt = NULL;
     gpgpu_L2_queue_config = NULL;
     gpgpu_ctx = ctx;
@@ -334,7 +335,8 @@ class memory_config {
   unsigned gpgpu_frfcfs_dram_sched_queue_size;
   unsigned gpgpu_dram_return_queue_size;
   enum dram_ctrl_t scheduler_type;
-  bool gpgpu_memlatency_stat;
+  unsigned gpgpu_memlatency_stat;
+  bool enable_dram_verbose_stats;
   unsigned m_n_mem;
   unsigned m_n_sub_partition_per_memory_channel;
   unsigned m_n_mem_sub_partition;
@@ -604,6 +606,7 @@ class gpgpu_sim : public gpgpu_t {
   void update_stats();
   void deadlock_check();
   void deadlock_debug_dump() const;
+  bool has_inflight_backend_work() const;
   void inc_completed_cta() { gpu_completed_cta++; }
   void get_pdom_stack_top_info(unsigned sid, unsigned tid, unsigned *pc,
                                unsigned *rpc);

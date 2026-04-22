@@ -28,8 +28,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <deque>
 #include <set>
 #include <vector>
+#include <map>
 #include "assert.h"
 
 #ifndef SCOREBOARD_H_
@@ -46,12 +48,29 @@ class Scoreboard {
   void releaseRegister(unsigned wid, unsigned regnum);
 
   bool checkCollision(unsigned wid, const inst_t *inst) const;
+  unsigned numCollisions(unsigned wid, const inst_t *inst) const;
+  void dumpCollisionRegs(FILE *fout, unsigned wid, const inst_t *inst,
+                         unsigned max_regs) const;
   bool pendingWrites(unsigned wid) const;
+  unsigned numPendingWrites(unsigned wid) const;
+  void dumpWarpPendingOwners(FILE *fout, unsigned wid, unsigned max_regs) const;
+  void dumpWarpPendingWrites(FILE *fout, unsigned wid, unsigned max_regs) const;
+  void dumpWarpDebugHistory(FILE *fout, unsigned wid, unsigned max_events) const;
   void printContents() const;
   const bool islongop(unsigned warp_id, unsigned regnum);
 
  private:
+  struct pending_reg_debug_event_t {
+    unsigned long long cycle;
+    unsigned regnum;
+    address_type pc;
+    unsigned op;
+    unsigned space_type;
+    const char *action;
+  };
+
   void reserveRegister(unsigned wid, unsigned regnum);
+  void recordDebugEvent(unsigned wid, unsigned regnum, const char *action);
   int get_sid() const { return m_sid; }
 
   unsigned m_sid;
@@ -59,6 +78,13 @@ class Scoreboard {
   // keeps track of pending writes to registers
   // indexed by warp id, reg_id => pending write count
   std::vector<std::set<unsigned> > reg_table;
+  struct pending_reg_owner_t {
+    address_type pc;
+    unsigned op;
+    unsigned space_type;
+  };
+  std::vector<std::map<unsigned, pending_reg_owner_t> > reg_owner_table;
+  std::vector<std::deque<pending_reg_debug_event_t> > reg_debug_history;
   // Register that depend on a long operation (global, local or tex memory)
   std::vector<std::set<unsigned> > longopregs;
 

@@ -430,7 +430,7 @@ void memory_partition_unit::print(FILE *fp) const {
     else
       fprintf(fp, " <NULL mem_fetch?>\n");
   }
-  m_dram->print(fp);
+  if (m_config->enable_dram_verbose_stats) m_dram->print(fp);
 }
 
 memory_sub_partition::memory_sub_partition(unsigned sub_partition_id,

@@ -1,3 +1,5 @@
+option(GPGPUSIM_ENABLE_LATPC "Enable LATPC model sources" OFF)
+
 # Exclude power_interface.cc if no power model
 list(APPEND gpgpusim_SRC addrdec.cc
     dram.cc
@@ -20,6 +22,13 @@ list(APPEND gpgpusim_SRC addrdec.cc
     stat-tool.cc
     traffic_breakdown.cc
     visualizer.cc)
+
+if(GPGPUSIM_ENABLE_LATPC)
+    list(APPEND gpgpusim_SRC
+        TLB_models/LatPC.cc
+        TLB_models/LatPCRegularity.cc)
+endif()
+
 if(NOT GPGPUSIM_USE_POWER_MODEL)
     list(REMOVE_ITEM ${gpgpusim_SRC} power_interface.cc)
 endif()
@@ -29,8 +38,13 @@ add_library(gpgpusim STATIC ${gpgpusim_SRC})
 target_include_directories(gpgpusim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(gpgpusim PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 
+if(GPGPUSIM_ENABLE_LATPC)
+target_compile_definitions(gpgpusim PRIVATE GPGPUSIM_ENABLE_LATPC=1)
+else()
+target_compile_definitions(gpgpusim PRIVATE GPGPUSIM_ENABLE_LATPC=0)
+endif()
+
 if(GPGPUSIM_USE_POWER_MODEL)
 target_compile_definitions(gpgpusim PRIVATE GPGPUSIM_POWER_MODEL)
 target_include_directories(gpgpusim PRIVATE ${GPGPUSIM_POWER_MODEL})
 endif()
-

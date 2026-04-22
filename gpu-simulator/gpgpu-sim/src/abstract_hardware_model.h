@@ -1235,6 +1235,7 @@ class warp_inst_t : public inst_t {
 
   // Count unique virtual pages touched by this warp instruction.
   unsigned count_unique_pages(unsigned page_size_bytes) const;
+  unsigned count_unique_vpn_strides(unsigned page_size_bytes) const;
 
 
   void print(FILE *fout) const;

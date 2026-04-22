@@ -34,7 +34,6 @@
 namespace {
 std::vector<tlb_tag_array *> g_trace_owner_tlbs;
 bool g_trace_owner_atexit_registered = false;
-
 void close_all_tlb_traces_at_exit() {
   for (size_t i = 0; i < g_trace_owner_tlbs.size(); ++i) {
     if (g_trace_owner_tlbs[i]) {
@@ -585,7 +584,8 @@ void page_walk_tracker::add_pending_request(new_addr_type vpn, mem_fetch *mf) {
 
 void page_walk_tracker::initiate_multilevel_walk(
     new_addr_type vpn, mem_fetch *mf, unsigned long long start_cycle,
-    const page_walk_config &config, page_size_t page_size) {
+    const page_walk_config &config, page_size_t page_size,
+    unsigned latpc_extra_latency) {
   assert(m_pending_walks.find(vpn) == m_pending_walks.end());
 
   pending_walk pw;
@@ -594,7 +594,8 @@ void page_walk_tracker::initiate_multilevel_walk(
   pw.waiting_requests.push_back(mf);
   pw.is_multilevel = true;
   pw.page_size = page_size;
-  pw.page_fault_latency = get_page_fault_latency(vpn, page_size);
+  pw.page_fault_latency =
+      get_page_fault_latency(vpn, page_size) + latpc_extra_latency;
   pw.page_fault_complete_cycle = 0;
 
   // Initialize multi-level walk state
@@ -644,11 +645,13 @@ void page_walk_tracker::initiate_multilevel_walk(
 // Initiate a parallel page walk by enqueuing request
 bool page_walk_tracker::initiate_parallel_walk(
     new_addr_type vpn, mem_fetch *mf, unsigned long long cycle,
-    const page_walk_config &config, page_size_t page_size) {
+    const page_walk_config &config, page_size_t page_size,
+    unsigned latpc_extra_latency) {
 
   if (!m_parallel_mode_enabled) {
     // Fall back to sequential mode
-    initiate_multilevel_walk(vpn, mf, cycle, config, page_size);
+    initiate_multilevel_walk(vpn, mf, cycle, config, page_size,
+                             latpc_extra_latency);
     return true;
   }
 
@@ -661,7 +664,8 @@ bool page_walk_tracker::initiate_parallel_walk(
   page_walk_request req;
   req.vpn = vpn;
   req.page_size = page_size;
-  req.page_fault_latency = get_page_fault_latency(vpn, page_size);
+  req.page_fault_latency =
+      get_page_fault_latency(vpn, page_size) + latpc_extra_latency;
   req.mf = mf;
   req.enqueue_cycle = cycle;
   req.priority = 0;  // Default priority
@@ -1304,6 +1308,10 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_last_total_tlb_reservation_cycles = 0;
   m_last_total_port_stalls = 0;
   m_last_total_mshr_fail_stalls = 0;
+  m_enable_dead_entry_stats = true;
+  m_dead_entry_miss_count = 0;
+  m_dead_entry_delta_sum = 0;
+  m_dead_entry_delta_histogram.assign(8, 0);
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
@@ -1421,6 +1429,14 @@ void tlb_tag_array::set_page_fault_latencies(unsigned latency_4kb,
   }
 }
 
+void tlb_tag_array::set_latpc_config(const latpc_config &latpc_cfg) {
+  m_latpc_config = latpc_cfg;
+  m_latpc_model.configure(latpc_cfg);
+  if (m_mshrs) {
+    m_mshrs->set_latpc_compression(latpc_cfg.regularity_mshr_enabled());
+  }
+}
+
 unsigned tlb_tag_array::get_page_fault_latency_cycles() const {
   if (m_config.get_page_size_type() == PAGE_2MB) {
     return m_page_fault_latency_2mb;
@@ -1494,6 +1510,34 @@ void tlb_tag_array::record_probe(bool hit) {
   }
 }
 
+void tlb_tag_array::debug_dump_request_state(FILE *fp, new_addr_type vaddr,
+                                             mem_fetch *mf) const {
+  const new_addr_type vpn = get_vpn(vaddr);
+  const int entry_idx = find_entry(vpn);
+  const bool walk_pending = m_page_walk_tracker.is_walk_pending(vpn);
+
+  bool mshr_probe = false;
+  bool mshr_has_request = false;
+  bool mshr_ready_queue_nonempty = false;
+  if (m_mshrs != NULL) {
+    tlb_mshr_table::request_key key;
+    mshr_probe = m_mshrs->probe(vpn, key);
+    if (mf != NULL && mshr_probe) {
+      mshr_has_request = m_mshrs->has_request(vpn, mf, key);
+    }
+    mshr_ready_queue_nonempty = m_mshrs->access_ready();
+  }
+
+  const enum tlb_request_status l2_probe =
+      (m_l2_tlb != NULL) ? m_l2_tlb->probe(vaddr) : TLB_HIT;
+
+  fprintf(fp,
+          "             tlb_state: entry=%d walk_pending=%d mshr_probe=%d mshr_has_req=%d mshr_ready_q=%d l2_probe=%s\n",
+          entry_idx >= 0 ? 1 : 0, walk_pending ? 1 : 0, mshr_probe ? 1 : 0,
+          mshr_has_request ? 1 : 0, mshr_ready_queue_nonempty ? 1 : 0,
+          m_l2_tlb != NULL ? tlb_request_status_str(l2_probe) : "N/A");
+}
+
 enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                mem_fetch *mf,
                                                unsigned long long cycle) {
@@ -1507,6 +1551,43 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   bool l1_classification_valid = false;
   bool count_forwarded_l2_request = false;
   bool count_unique_l1_access = true;
+  const unsigned long long request_pc = (mf != NULL) ? mf->get_pc() : 0;
+  const page_size_t page_size = m_config.get_page_size_type();
+  auto get_walk_base_latency = [&]() -> unsigned {
+    if (!m_page_walk_config.is_enabled()) {
+      return m_config.get_miss_penalty();
+    }
+
+    unsigned levels = 4;
+    if (page_size == PAGE_2MB) {
+      levels = 3;
+    } else if (page_size == PAGE_1GB) {
+      levels = 2;
+    }
+
+    unsigned total = 0;
+    for (unsigned i = 0; i < levels; ++i) {
+      total += m_page_walk_config.get_level_latency(i);
+    }
+    return total;
+  };
+  auto get_latpc_walk_adjust = [&](unsigned base_latency) -> unsigned {
+    if (!m_latpc_model.enabled()) {
+      return 0;
+    }
+
+    unsigned predicted =
+        m_latpc_model.predict_latency(request_pc, (uint64_t)vpn, base_latency);
+
+    // Conservative online update: repeated misses for same PC/VPN increase
+    // predicted walk penalty over time.
+    m_latpc_model.update(request_pc, (uint64_t)vpn, 1, cycle);
+
+    if (predicted <= base_latency) {
+      return 0;
+    }
+    return predicted - base_latency;
+  };
   if (is_l1_tlb && mf != NULL && !mf->is_mem_req_trace_emitted()) {
     emit_mem_request_trace(vaddr, mf, cycle);
     mf->mark_mem_req_trace_emitted();
@@ -1627,11 +1708,117 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     return return_status(TLB_HIT);
   }
 
+  // TLB MISS - baseline/latency mode with hierarchical MSHRs:
+  // reserve/merge in L1 MSHR first, then forward first miss to L2.
+  if (m_l2_tlb != NULL && m_mshrs != NULL &&
+      !m_latpc_config.regularity_mshr_enabled()) {
+    // This request missed in L1. Count the L1 miss once per unique request.
+    if (is_l1_tlb && count_unique_l1_access) {
+      m_miss_count++;
+      if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
+    }
+
+    tlb_mshr_table::request_key req_key;
+    bool mshr_hit = m_mshrs->probe(vpn, req_key);
+    if (mshr_hit) {
+      // Re-check L2 for any in-flight VPN entry. The original merged mem_fetch
+      // can age out or be recycled before the translation completes, so do not
+      // require exact pointer identity before recognizing a completed L2 fill.
+      enum tlb_request_status l2_probe_status = m_l2_tlb->probe(vaddr);
+      m_l2_tlb->record_probe(l2_probe_status == TLB_HIT);
+      if (l2_probe_status == TLB_HIT) {
+        new_addr_type ppn = m_l2_tlb->get_ppn(vpn);
+        fill_from_l2(vpn, ppn, cycle);
+        m_l2_hit_count++;
+        m_mshrs->clear_entry(vpn, req_key);
+        update_stats(false, true, false, count_unique_l1_access);
+        if (mf->get_tlb_request_cycle() > 0) {
+          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+        }
+        return return_status(TLB_HIT);
+      }
+
+      if (m_mshrs->has_request(vpn, mf, req_key)) {
+        m_stall_count++;
+        update_stats(false, false, true, count_unique_l1_access);
+        return return_status(TLB_MISS_PENDING);
+      }
+
+      bool mshr_avail = !m_mshrs->full(vpn, req_key);
+      if (mshr_avail) {
+        // Merge with in-flight L1 MSHR entry; do not re-forward to L2.
+        m_mshrs->add(vpn, mf, req_key);
+        m_mshr_hits++;
+        m_stall_count++;
+        update_stats(false, false, true, count_unique_l1_access);
+        if (mf->get_tlb_request_cycle() > 0) {
+          m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+        }
+        return return_status(TLB_MISS_PENDING);
+      }
+
+      // Existing VPN translation is already in flight, but the merged-request
+      // list is saturated. Keep waiting rather than treating this as a new
+      // reservation failure, otherwise stale merged pointers can deadlock the
+      // retry path permanently.
+      m_stall_count++;
+      update_stats(false, false, true, count_unique_l1_access);
+      return return_status(TLB_MISS_PENDING);
+    }
+
+    bool mshr_avail = !m_mshrs->full(vpn, req_key);
+    if (!mshr_avail) {
+      m_mshr_alloc_fail++;
+      m_mshr_fail_stalls++;
+      m_stall_count++;
+      update_stats(false, false, true, count_unique_l1_access);
+      return return_status(TLB_RESERVATION_FAIL);
+    }
+
+    // First miss for this VPN at L1: allocate L1 MSHR and forward to L2.
+    m_mshrs->add(vpn, mf, req_key);
+
+    enum tlb_request_status l2_probe_status = m_l2_tlb->probe(vaddr);
+    m_l2_tlb->record_probe(l2_probe_status == TLB_HIT);
+
+    enum tlb_request_status l2_status = m_l2_tlb->access(vaddr, mf, cycle);
+
+    if (l2_probe_status == TLB_HIT || l2_status == TLB_HIT) {
+      new_addr_type ppn = m_l2_tlb->get_ppn(vpn);
+      fill_from_l2(vpn, ppn, cycle);
+      m_l2_hit_count++;
+      // No wait state needed in L1 MSHR on L2 hit.
+      m_mshrs->remove(vpn, mf, req_key);
+
+      update_stats(false, true, false, count_unique_l1_access);
+      if (mf->get_tlb_request_cycle() > 0) {
+        m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
+      return return_status(TLB_HIT);
+    }
+
+    if (l2_status == TLB_MISS_PENDING || l2_status == TLB_MISS) {
+      m_stall_count++;
+      update_stats(false, true, true, count_unique_l1_access);
+      if (mf->get_tlb_request_cycle() > 0) {
+        m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+      }
+      return return_status(l2_status);
+    }
+
+    // L2 could not accept/track request; roll back L1 reservation.
+    m_mshrs->remove(vpn, mf, req_key);
+    m_stall_count++;
+    update_stats(false, true, true, count_unique_l1_access);
+    return return_status(l2_status);
+  }
+
   // TLB MISS - check L2 TLB if available
   if (m_l2_tlb != NULL) {
     // This request missed in L1. Count the L1 miss once per unique request.
     if (is_l1_tlb && count_unique_l1_access) {
       m_miss_count++;
+      if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
     }
 
     // Check L2 TLB
@@ -1669,49 +1856,67 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     }
   }
 
-  // TLB MISS - check L2 TLB if available
+  // TLB MISS - MSHR handling (baseline or LATC-compressed)
   if (m_mshrs) {
-    // MSHR-based miss handling
-    bool mshr_hit = m_mshrs->probe(vpn);
-    if (mshr_hit && m_mshrs->has_request(vpn, mf)) {
-      // Already tracked by this VPN's MSHR entry; do not re-merge on retries.
+    tlb_mshr_table::request_key req_key;
+    if (m_latpc_config.regularity_mshr_enabled() && mf != NULL) {
+      const latpc_regularity_info reg_info =
+          m_latpc_regularity_detector.classify(
+              mf->get_inst(), mf->get_access_warp_mask(), vpn,
+              m_config.get_page_offset_bits());
+      if (reg_info.valid && reg_info.compressible && reg_info.stride != 0 &&
+          reg_info.index < 32) {
+        req_key.use_compression = true;
+        req_key.base_vpn = reg_info.base_vpn;
+        req_key.stride = reg_info.stride;
+        req_key.index = reg_info.index;
+        req_key.valid_mask = reg_info.valid_mask;
+      }
+    }
+
+    bool mshr_hit = m_mshrs->probe(vpn, req_key);
+    if (mshr_hit && m_mshrs->has_request(vpn, mf, req_key)) {
+      // Already tracked by this MSHR entry; do not re-merge on retries.
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
       return return_status(TLB_MISS_PENDING);
     }
-    bool mshr_avail = !m_mshrs->full(vpn);
+    bool mshr_avail = !m_mshrs->full(vpn, req_key);
 
     if (mshr_hit && mshr_avail) {
       // MSHR HIT: Merge with existing page walk
-      m_mshrs->add(vpn, mf);
+      m_mshrs->add(vpn, mf, req_key);
       m_mshr_hits++;
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
-      
+
       // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
       if (mf->get_tlb_request_cycle() > 0) {
-         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+        m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
       return return_status(TLB_MISS_PENDING);
 
     } else if (!mshr_hit && mshr_avail) {
       // MSHR MISS: Allocate new entry and start page walk
-      m_mshrs->add(vpn, mf);
+      m_mshrs->add(vpn, mf, req_key);
       if (count_local_counter_event) {
         m_miss_count++;
+        if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
       }
 
-
       // Initiate page walk (parallel if enabled, otherwise sequential)
+      const unsigned walk_base_latency = get_walk_base_latency();
+      const unsigned latpc_extra_latency =
+          get_latpc_walk_adjust(walk_base_latency);
       if (m_page_walk_config.is_enabled()) {
         if (m_page_walk_config.is_parallel_walkers_enabled()) {
           // Try parallel walk
           bool success = m_page_walk_tracker.initiate_parallel_walk(
-              vpn, mf, cycle, m_page_walk_config,
-              m_config.get_page_size_type());
+              vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
+              latpc_extra_latency);
           if (!success) {
             // Roll back the just-added MSHR entry because no walk was enqueued.
-            m_mshrs->remove(vpn, mf);
+            m_mshrs->remove(vpn, mf, req_key);
             // Queue full, return stall status
             m_stall_count++;
             update_stats(false, false, true, count_unique_l1_access);
@@ -1727,9 +1932,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           }
         } else {
           // Sequential multi-level walk
-          m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                        m_page_walk_config,
-                                                        m_config.get_page_size_type());
+          m_page_walk_tracker.initiate_multilevel_walk(
+              vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
+              latpc_extra_latency);
           if (is_shared_l2) {
             m_forwarded_miss_count++;
             unsigned set_idx = get_set_index(vpn);
@@ -1740,8 +1945,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         }
       } else {
         // Legacy single-level walk
-        m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
-                                          m_config.get_miss_penalty());
+        m_page_walk_tracker.initiate_walk(
+            vpn, mf, cycle, m_config.get_miss_penalty() + latpc_extra_latency);
         if (is_shared_l2) {
           m_forwarded_miss_count++;
           unsigned set_idx = get_set_index(vpn);
@@ -1752,10 +1957,10 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       }
 
       update_stats(false, true, false, count_unique_l1_access);
-      
+
       // Accumulate reservation latency (successful entry into MSHR/Miss Queue)
       if (mf->get_tlb_request_cycle() > 0) {
-         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
+        m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
       return return_status(TLB_MISS_PENDING);
 
@@ -1788,15 +1993,19 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // New TLB MISS - initiate page walk
     if (count_local_counter_event) {
       m_miss_count++;
+      if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
     }
 
     // Initiate page walk (parallel if enabled, otherwise sequential)
+    const unsigned walk_base_latency = get_walk_base_latency();
+    const unsigned latpc_extra_latency =
+        get_latpc_walk_adjust(walk_base_latency);
     if (m_page_walk_config.is_enabled()) {
       if (m_page_walk_config.is_parallel_walkers_enabled()) {
         // Try parallel walk
         bool success = m_page_walk_tracker.initiate_parallel_walk(
-            vpn, mf, cycle, m_page_walk_config,
-            m_config.get_page_size_type());
+            vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
+            latpc_extra_latency);
         if (!success) {
           // Queue full, return stall status
           m_stall_count++;
@@ -1805,14 +2014,14 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         }
       } else {
         // Sequential multi-level walk
-        m_page_walk_tracker.initiate_multilevel_walk(vpn, mf, cycle,
-                                                      m_page_walk_config,
-                                                      m_config.get_page_size_type());
+        m_page_walk_tracker.initiate_multilevel_walk(
+            vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
+            latpc_extra_latency);
       }
     } else {
       // Legacy single-level walk
-      m_page_walk_tracker.initiate_walk(vpn, mf, cycle,
-                                        m_config.get_miss_penalty());
+      m_page_walk_tracker.initiate_walk(
+          vpn, mf, cycle, m_config.get_miss_penalty() + latpc_extra_latency);
     }
 
     update_stats(false, true, false, count_unique_l1_access);
@@ -2228,6 +2437,33 @@ void tlb_tag_array::print(FILE *fp) const {
               l2_hit_rate, l2_hit_rate * 100.0f);
     }
 
+    if (m_enable_dead_entry_stats && m_dead_entry_miss_count > 0) {
+      static const char *k_dead_entry_bin_labels[8] = {
+          "[0,99]",        "[100,999]",      "[1k,9.9k]",
+          "[10k,99k]",     "[100k,999k]",    "[1M,9.9M]",
+          "[10M,99.9M]",   "[100M,+inf)"};
+      const double dead_ratio =
+          (misses_to_print > 0)
+              ? ((double)m_dead_entry_miss_count / (double)misses_to_print)
+              : 0.0;
+      const double avg_delta =
+          (m_dead_entry_miss_count > 0)
+              ? ((double)m_dead_entry_delta_sum /
+                 (double)m_dead_entry_miss_count)
+              : 0.0;
+
+      fprintf(fp, "\nDead Entry Miss Statistics:\n");
+      fprintf(fp, "  DeadEntryMisses: %llu\n", m_dead_entry_miss_count);
+      fprintf(fp, "  DeadEntryMissRatio: %.4f (%.2f%% of misses)\n", dead_ratio,
+              dead_ratio * 100.0);
+      fprintf(fp, "  DeadEntryDeltaAvgCycles: %.2f\n", avg_delta);
+      fprintf(fp, "  DeadEntryDeltaHistogram:\n");
+      for (unsigned i = 0; i < m_dead_entry_delta_histogram.size() && i < 8; i++) {
+        fprintf(fp, "    %s: %llu\n", k_dead_entry_bin_labels[i],
+                m_dead_entry_delta_histogram[i]);
+      }
+    }
+
     if (m_stats && use_forwarded_l2_counters) {
       unsigned long long total_thread_mem_insts =  m_stats->get_total_thread_mem_insts();
       if (total_thread_mem_insts > 0) {
@@ -2597,6 +2833,7 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
 
   if (m_mshrs) {
     m_mshrs->print_stats(fp);
+    m_mshrs->deadlock_debug_dump(fp);
   }
 }
 
@@ -2615,6 +2852,39 @@ bool tlb_tag_array::is_full() const {
     if (!m_entries[i].m_valid) return false;
   }
   return true;
+}
+
+unsigned tlb_tag_array::get_dead_entry_histogram_bin(
+    unsigned long long delta) const {
+  if (delta < 100ULL) return 0;
+  if (delta < 1000ULL) return 1;
+  if (delta < 10000ULL) return 2;
+  if (delta < 100000ULL) return 3;
+  if (delta < 1000000ULL) return 4;
+  if (delta < 10000000ULL) return 5;
+  if (delta < 100000000ULL) return 6;
+  return 7;
+}
+
+void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
+                                           unsigned long long cycle) {
+  std::map<new_addr_type, unsigned long long>::const_iterator it =
+      m_last_evicted_cycle_by_vpn.find(missed_vpn);
+  if (it == m_last_evicted_cycle_by_vpn.end()) {
+    return;
+  }
+
+  if (cycle < it->second) {
+    return;
+  }
+
+  const unsigned long long delta = cycle - it->second;
+  const unsigned bin = get_dead_entry_histogram_bin(delta);
+  if (bin < m_dead_entry_delta_histogram.size()) {
+    m_dead_entry_delta_histogram[bin]++;
+  }
+  m_dead_entry_miss_count++;
+  m_dead_entry_delta_sum += delta;
 }
 
 // ============================================================================
@@ -2667,6 +2937,11 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
   // Find LRU entry in the set for this VPN
   unsigned entry_idx = find_lru_entry(vpn);
 
+  // If the selected entry is valid, this allocation evicts the current VPN.
+  if (m_entries[entry_idx].m_valid && m_entries[entry_idx].m_vpn != vpn) {
+    m_last_evicted_cycle_by_vpn[m_entries[entry_idx].m_vpn] = cycle;
+  }
+
   // Allocate entry
   m_entries[entry_idx].m_valid = true;
   m_entries[entry_idx].m_vpn = vpn;
@@ -2691,28 +2966,72 @@ void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,
     }
   }
 }
-
 //////////////////////////
 // TLB MSHR Implementation
 //////////////////////////
 
+namespace {
+
+bool mshr_use_compression(bool compression_enabled,
+                          const tlb_mshr_table::request_key &key) {
+  return compression_enabled && key.use_compression && key.stride != 0 &&
+         key.index < 32;
+}
+
+unsigned mshr_index_to_bit(unsigned index) {
+  if (index >= 32) return 0;
+  return (1u << index);
+}
+
+}  // namespace
+
 tlb_mshr_table::tlb_mshr_table(unsigned num_entries, unsigned max_merged)
-    : m_num_entries(num_entries), m_max_merged(max_merged) {
+    : m_num_entries(num_entries),
+      m_max_merged(max_merged),
+      m_latpc_compression_enabled(false) {
   // Initialize empty MSHR table
 }
 
 tlb_mshr_table::~tlb_mshr_table() {
-  // Clean up any remaining entries
   m_data.clear();
+  m_compressed_data.clear();
+  m_walk_vpn_to_compressed_tag.clear();
   m_current_response.clear();
 }
 
 bool tlb_mshr_table::probe(new_addr_type vpn) const {
-  // Check if VPN already has an MSHR entry
+  if (m_data.find(vpn) != m_data.end()) return true;
+  return m_walk_vpn_to_compressed_tag.find(vpn) !=
+         m_walk_vpn_to_compressed_tag.end();
+}
+
+bool tlb_mshr_table::probe(new_addr_type vpn, const request_key &key) const {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+    return m_compressed_data.find(tag) != m_compressed_data.end();
+  }
   return m_data.find(vpn) != m_data.end();
 }
 
-bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf) const {
+bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf,
+                                 const request_key &key) const {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+    compressed_table::const_iterator iter = m_compressed_data.find(tag);
+    if (iter == m_compressed_data.end()) return false;
+
+    const mshr_entry &entry = iter->second;
+    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+         it != entry.m_list.end(); ++it) {
+      if (*it == mf) return true;
+    }
+    return false;
+  }
+
   table::const_iterator iter = m_data.find(vpn);
   if (iter == m_data.end()) return false;
 
@@ -2724,38 +3043,119 @@ bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf) const {
   return false;
 }
 
-bool tlb_mshr_table::full(new_addr_type vpn) const {
+bool tlb_mshr_table::full(new_addr_type vpn, const request_key &key) const {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+    compressed_table::const_iterator iter = m_compressed_data.find(tag);
+
+    if (iter != m_compressed_data.end()) {
+      const mshr_entry &entry = iter->second;
+      return entry.m_list.size() >= m_max_merged;
+    }
+
+    const size_t total_entries = m_data.size() + m_compressed_data.size();
+    return total_entries >= m_num_entries;
+  }
+
   table::const_iterator iter = m_data.find(vpn);
-  
   if (iter != m_data.end()) {
-    // Entry exists - check if we can merge
     const mshr_entry &entry = iter->second;
     return entry.m_list.size() >= m_max_merged;
-  } else {
-    // No entry - check if we can allocate a new one
-    return m_data.size() >= m_num_entries;
   }
+
+  const size_t total_entries = m_data.size() + m_compressed_data.size();
+  return total_entries >= m_num_entries;
 }
 
-void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf) {
+void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
+                         const request_key &key) {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+
+    compressed_table::iterator iter = m_compressed_data.find(tag);
+    if (iter != m_compressed_data.end()) {
+      mshr_entry &entry = iter->second;
+      assert(entry.m_list.size() < m_max_merged);
+      entry.m_list.push_back(mf);
+      entry.m_valid_mask |= key.valid_mask;
+      entry.m_valid_mask |= mshr_index_to_bit(key.index);
+      return;
+    }
+
+    assert((m_data.size() + m_compressed_data.size()) < m_num_entries);
+    mshr_entry new_entry;
+    new_entry.m_list.push_back(mf);
+    new_entry.m_ready = false;
+    new_entry.m_is_compressed = true;
+    new_entry.m_walk_vpn = vpn;
+    new_entry.m_base_vpn = key.base_vpn;
+    new_entry.m_stride = key.stride;
+    new_entry.m_valid_mask = key.valid_mask | mshr_index_to_bit(key.index);
+    m_compressed_data[tag] = new_entry;
+    m_walk_vpn_to_compressed_tag[vpn] = tag;
+    return;
+  }
+
   table::iterator iter = m_data.find(vpn);
-  
   if (iter != m_data.end()) {
-    // Merge with existing entry
     mshr_entry &entry = iter->second;
     assert(entry.m_list.size() < m_max_merged);
     entry.m_list.push_back(mf);
   } else {
-    // Allocate new entry
-    assert(m_data.size() < m_num_entries);
+    assert((m_data.size() + m_compressed_data.size()) < m_num_entries);
     mshr_entry new_entry;
     new_entry.m_list.push_back(mf);
     new_entry.m_ready = false;
+    new_entry.m_is_compressed = false;
+    new_entry.m_walk_vpn = vpn;
+    new_entry.m_base_vpn = vpn;
+    new_entry.m_stride = 0;
+    new_entry.m_valid_mask = 0x1u;
     m_data[vpn] = new_entry;
   }
 }
 
-void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf) {
+void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf,
+                            const request_key &key) {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+    compressed_table::iterator iter = m_compressed_data.find(tag);
+    assert(iter != m_compressed_data.end());
+
+    mshr_entry &entry = iter->second;
+    bool removed = false;
+    for (std::list<mem_fetch *>::iterator it = entry.m_list.begin();
+         it != entry.m_list.end(); ++it) {
+      if (*it == mf) {
+        entry.m_list.erase(it);
+        removed = true;
+        break;
+      }
+    }
+    assert(removed);
+
+    if (entry.m_list.empty()) {
+      if (entry.m_ready) {
+        for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
+             qit != m_current_response.end(); ++qit) {
+          if (*qit == entry.m_walk_vpn) {
+            m_current_response.erase(qit);
+            break;
+          }
+        }
+      }
+      m_walk_vpn_to_compressed_tag.erase(entry.m_walk_vpn);
+      m_compressed_data.erase(iter);
+    }
+    return;
+  }
+
   table::iterator iter = m_data.find(vpn);
   assert(iter != m_data.end());
 
@@ -2785,53 +3185,199 @@ void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf) {
   }
 }
 
-void tlb_mshr_table::mark_ready(new_addr_type vpn) {
+void tlb_mshr_table::clear_entry(new_addr_type vpn, const request_key &key) {
+  if (mshr_use_compression(m_latpc_compression_enabled, key)) {
+    compressed_tag tag;
+    tag.base_vpn = key.base_vpn;
+    tag.stride = key.stride;
+    compressed_table::iterator iter = m_compressed_data.find(tag);
+    if (iter == m_compressed_data.end()) return;
+
+    mshr_entry &entry = iter->second;
+    if (entry.m_ready) {
+      for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
+           qit != m_current_response.end(); ++qit) {
+        if (*qit == entry.m_walk_vpn) {
+          m_current_response.erase(qit);
+          break;
+        }
+      }
+    }
+    m_walk_vpn_to_compressed_tag.erase(entry.m_walk_vpn);
+    m_compressed_data.erase(iter);
+    return;
+  }
+
   table::iterator iter = m_data.find(vpn);
-  assert(iter != m_data.end());  // Entry must exist
-  
-  mshr_entry &entry = iter->second;
-  assert(!entry.m_ready);  // Should not already be ready
-  entry.m_ready = true;
-  
-  // Add to ready queue
-  m_current_response.push_back(vpn);
+  if (iter == m_data.end()) return;
+
+  if (iter->second.m_ready) {
+    for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
+         qit != m_current_response.end(); ++qit) {
+      if (*qit == vpn) {
+        m_current_response.erase(qit);
+        break;
+      }
+    }
+  }
+  m_data.erase(iter);
+}
+
+void tlb_mshr_table::mark_ready(new_addr_type vpn) {
+  table::iterator base_iter = m_data.find(vpn);
+  if (base_iter != m_data.end()) {
+    mshr_entry &entry = base_iter->second;
+    if (!entry.m_ready) {
+      entry.m_ready = true;
+      m_current_response.push_back(vpn);
+    }
+    return;
+  }
+
+  std::map<new_addr_type, compressed_tag>::iterator walk_it =
+      m_walk_vpn_to_compressed_tag.find(vpn);
+  if (walk_it == m_walk_vpn_to_compressed_tag.end()) {
+    return;
+  }
+
+  compressed_table::iterator comp_iter = m_compressed_data.find(walk_it->second);
+  if (comp_iter == m_compressed_data.end()) {
+    m_walk_vpn_to_compressed_tag.erase(walk_it);
+    return;
+  }
+
+  mshr_entry &entry = comp_iter->second;
+  if (!entry.m_ready) {
+    entry.m_ready = true;
+    m_current_response.push_back(entry.m_walk_vpn);
+  }
 }
 
 mem_fetch *tlb_mshr_table::next_access() {
   assert(!m_current_response.empty());
-  
-  // Get next ready VPN
-  new_addr_type vpn = m_current_response.front();
-  
-  table::iterator iter = m_data.find(vpn);
-  assert(iter != m_data.end());
-  mshr_entry &entry = iter->second;
+
+  new_addr_type walk_vpn = m_current_response.front();
+
+  table::iterator base_iter = m_data.find(walk_vpn);
+  if (base_iter != m_data.end()) {
+    mshr_entry &entry = base_iter->second;
+    assert(entry.m_ready);
+    assert(!entry.m_list.empty());
+
+    mem_fetch *mf = entry.m_list.front();
+    entry.m_list.pop_front();
+
+    if (entry.m_list.empty()) {
+      m_data.erase(base_iter);
+      m_current_response.pop_front();
+    }
+
+    return mf;
+  }
+
+  std::map<new_addr_type, compressed_tag>::iterator walk_it =
+      m_walk_vpn_to_compressed_tag.find(walk_vpn);
+  assert(walk_it != m_walk_vpn_to_compressed_tag.end());
+
+  compressed_table::iterator comp_iter = m_compressed_data.find(walk_it->second);
+  assert(comp_iter != m_compressed_data.end());
+
+  mshr_entry &entry = comp_iter->second;
   assert(entry.m_ready);
   assert(!entry.m_list.empty());
-  
-  // Pop one request from the list
+
   mem_fetch *mf = entry.m_list.front();
   entry.m_list.pop_front();
-  
-  // If list is empty, remove entry
+
   if (entry.m_list.empty()) {
-    m_data.erase(iter);
+    m_walk_vpn_to_compressed_tag.erase(walk_it);
+    m_compressed_data.erase(comp_iter);
     m_current_response.pop_front();
   }
-  
+
   return mf;
 }
 
 void tlb_mshr_table::print_stats(FILE *fp) const {
-  fprintf(fp, "  MSHR entries in use: %lu / %u\n", m_data.size(), m_num_entries);
-  
+  const size_t total_entries = m_data.size() + m_compressed_data.size();
+  fprintf(fp, "  MSHR entries in use: %lu / %u\n", (unsigned long)total_entries,
+          m_num_entries);
+  fprintf(fp, "  LATC Compression: %s\n",
+          m_latpc_compression_enabled ? "on" : "off");
+  fprintf(fp, "  Baseline entries: %lu\n", (unsigned long)m_data.size());
+  fprintf(fp, "  Compressed entries: %lu\n",
+          (unsigned long)m_compressed_data.size());
+
   unsigned total_requests = 0;
-  for (table::const_iterator iter = m_data.begin(); iter != m_data.end(); ++iter) {
+  for (table::const_iterator iter = m_data.begin(); iter != m_data.end();
+       ++iter) {
     total_requests += iter->second.m_list.size();
   }
-  
-  if (!m_data.empty()) {
+  for (compressed_table::const_iterator iter = m_compressed_data.begin();
+       iter != m_compressed_data.end(); ++iter) {
+    total_requests += iter->second.m_list.size();
+  }
+
+  if (total_entries > 0) {
     fprintf(fp, "  Average requests per MSHR entry: %.2f\n",
-            (double)total_requests / m_data.size());
+            (double)total_requests / (double)total_entries);
+  }
+}
+
+void tlb_mshr_table::deadlock_debug_dump(FILE *fp, unsigned max_entries) const {
+  if (fp == NULL) return;
+
+  fprintf(fp, "  Ready response queue depth: %lu\n",
+          (unsigned long)m_current_response.size());
+
+  unsigned dumped = 0;
+  for (table::const_iterator iter = m_data.begin();
+       iter != m_data.end() && dumped < max_entries; ++iter, ++dumped) {
+    const mshr_entry &entry = iter->second;
+    fprintf(fp,
+            "  MSHR[%u] vpn=0x%llx ready=%u merged=%lu walk_vpn=0x%llx",
+            dumped, (unsigned long long)iter->first, entry.m_ready ? 1 : 0,
+            (unsigned long)entry.m_list.size(),
+            (unsigned long long)entry.m_walk_vpn);
+    unsigned sample = 0;
+    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+         it != entry.m_list.end() && sample < 3; ++it, ++sample) {
+      const mem_fetch *mf = *it;
+      fprintf(fp,
+              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx}", sample,
+              mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
+              mf ? mf->get_wid() : 0,
+              mf ? (unsigned long long)mf->get_pc() : 0,
+              mf ? (unsigned long long)mf->get_addr() : 0);
+    }
+    fprintf(fp, "\n");
+  }
+
+  for (compressed_table::const_iterator iter = m_compressed_data.begin();
+       iter != m_compressed_data.end() && dumped < max_entries; ++iter, ++dumped) {
+    const mshr_entry &entry = iter->second;
+    fprintf(fp,
+            "  MSHR[%u] comp base=0x%llx stride=0x%llx ready=%u merged=%lu walk_vpn=0x%llx mask=0x%x",
+            dumped, (unsigned long long)iter->first.base_vpn,
+            (unsigned long long)iter->first.stride, entry.m_ready ? 1 : 0,
+            (unsigned long)entry.m_list.size(),
+            (unsigned long long)entry.m_walk_vpn, entry.m_valid_mask);
+    unsigned sample = 0;
+    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+         it != entry.m_list.end() && sample < 3; ++it, ++sample) {
+      const mem_fetch *mf = *it;
+      fprintf(fp,
+              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx}", sample,
+              mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
+              mf ? mf->get_wid() : 0,
+              mf ? (unsigned long long)mf->get_pc() : 0,
+              mf ? (unsigned long long)mf->get_addr() : 0);
+    }
+    fprintf(fp, "\n");
+  }
+
+  if ((m_data.size() + m_compressed_data.size()) > max_entries) {
+    fprintf(fp, "  ... truncated MSHR entry dump to first %u entries\n",
+            max_entries);
   }
 }

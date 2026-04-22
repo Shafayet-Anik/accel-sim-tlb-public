@@ -30,6 +30,7 @@
 
 DEBUG?=0
 TRACE?=0
+GPGPUSIM_ENABLE_LATPC ?= 0
 
 ifeq ($(DEBUG),1)
 	CXXFLAGS = -Wall -DDEBUG
@@ -54,6 +55,7 @@ else
 endif
 
 CXXFLAGS += -I$(CUDA_INSTALL_PATH)/include
+CXXFLAGS += -DGPGPUSIM_ENABLE_LATPC=$(GPGPUSIM_ENABLE_LATPC)
 
 POWER_FLAGS=
 ifneq ($(GPGPUSIM_POWER_MODEL),)
@@ -68,7 +70,13 @@ OEXT = o
 
 OUTPUT_DIR=$(SIM_OBJ_FILES_DIR)/gpgpu-sim
 
-SRCS = $(shell ls *.cc)
+LOCAL_SRCS = $(shell ls *.cc)
+ifneq ($(filter 1 on ON true TRUE,$(GPGPUSIM_ENABLE_LATPC)),)
+MODEL_SRCS = $(shell ls TLB_models/*.cc 2>/dev/null)
+else
+MODEL_SRCS =
+endif
+SRCS = $(LOCAL_SRCS) $(MODEL_SRCS)
 
 EXCLUDES = 
 
@@ -90,6 +98,7 @@ depend:
 	makedepend -f$(OUTPUT_DIR)/Makefile.makedepend -p$(OUTPUT_DIR)/ $(CSRCS) 2> /dev/null
 
 $(OUTPUT_DIR)/%.$(OEXT): %.cc
+	@mkdir -p $(dir $(OUTPUT_DIR)/$*.$(OEXT))
 	$(CPP) $(OPTFLAGS) $(CXXFLAGS) $(POWER_FLAGS) -o $(OUTPUT_DIR)/$*.$(OEXT) -c $*.cc
 
 clean:
