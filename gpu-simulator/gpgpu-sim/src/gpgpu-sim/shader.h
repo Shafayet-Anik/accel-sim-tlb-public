@@ -1417,7 +1417,8 @@ class ldst_unit : public pipelined_simd_unit {
   void print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                          unsigned &dl1_misses);
   void print_tlb_stats(FILE *fp);
-  void print_tlb_deadlock_debug(FILE *fp);
+  void print_tlb_deadlock_debug(FILE *fp,
+                                unsigned long long current_cycle = 0);
   void get_cache_stats(unsigned &read_accesses, unsigned &write_accesses,
                        unsigned &read_misses, unsigned &write_misses,
                        unsigned cache_type);
@@ -2333,7 +2334,8 @@ class shader_core_ctx : public core_t {
   void print_cache_stats(FILE *fp, unsigned &dl1_accesses,
                          unsigned &dl1_misses);
   void print_tlb_stats(FILE *fp);
-  void print_tlb_deadlock_debug(FILE *fp);
+  void print_tlb_deadlock_debug(FILE *fp,
+                                unsigned long long current_cycle = 0);
 
   void get_cache_stats(cache_stats &cs);
   void get_L1I_sub_stats(struct cache_sub_stats &css) const;
@@ -2692,6 +2694,8 @@ class shader_core_ctx : public core_t {
                                        unsigned *pc, unsigned *rpc) = 0;
   virtual const active_mask_t &get_active_mask(unsigned warp_id,
                                                const warp_inst_t *pI) = 0;
+  virtual void maybe_finalize_exhausted_warp(unsigned warp_id,
+                                             bool no_pending_writes) {}
 
   // Returns numbers of addresses in translated_addrs
   unsigned translate_local_memaddr(address_type localaddr, unsigned tid,

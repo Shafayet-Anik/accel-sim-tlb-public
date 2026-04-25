@@ -1437,6 +1437,7 @@ bool gpgpu_sim::has_inflight_backend_work() const {
 }
 
 void gpgpu_sim::deadlock_debug_dump() const {
+  const unsigned long long current_cycle = gpu_sim_cycle + gpu_tot_sim_cycle;
   printf("\n================ DEADLOCK DEBUG DUMP ================\n");
   printf("Progress:\n");
   printf("  gpu_sim_cycle=%llu gpu_tot_sim_cycle=%llu\n",
@@ -1490,13 +1491,13 @@ void gpgpu_sim::deadlock_debug_dump() const {
          busy_partitions, m_memory_config->m_n_mem);
 
   if (m_L2_TLB != NULL) {
-    m_L2_TLB->deadlock_debug_dump(stdout);
+    m_L2_TLB->deadlock_debug_dump(stdout, current_cycle);
   } else {
     printf("\n--- TLB Deadlock Debug: L2_TLB_4KB_SHARED is disabled ---\n");
   }
 
   if (m_L2_TLB_2MB != NULL) {
-    m_L2_TLB_2MB->deadlock_debug_dump(stdout);
+    m_L2_TLB_2MB->deadlock_debug_dump(stdout, current_cycle);
   } else {
     printf("\n--- TLB Deadlock Debug: L2_TLB_2MB_SHARED is disabled ---\n");
   }

@@ -1210,6 +1210,7 @@ void shader_core_ctx::fetch() {
             (m_last_warp_fetched + 1 + i) % m_config->max_warps_per_shader;
 
         const bool no_pending_writes = !m_scoreboard->pendingWrites(warp_id);
+        maybe_finalize_exhausted_warp(warp_id, no_pending_writes);
 
         // Guarded cleanup for stranded decode entries: if a warp is
         // functionally complete and only ibuffer entries keep inst_in_pipeline
@@ -2152,14 +2153,15 @@ void ldst_unit::print_tlb_stats(FILE *fp) {
   }
 }
 
-void ldst_unit::print_tlb_deadlock_debug(FILE *fp) {
+void ldst_unit::print_tlb_deadlock_debug(FILE *fp,
+                                         unsigned long long current_cycle) {
   if (m_L1D_TLB) {
     fprintf(fp, "\n--- L1 Data TLB Deadlock Debug (4KB pages) ---\n");
-    m_L1D_TLB->deadlock_debug_dump(fp);
+    m_L1D_TLB->deadlock_debug_dump(fp, current_cycle);
   }
   if (m_L1D_TLB_2MB) {
     fprintf(fp, "\n--- L1 Data TLB Deadlock Debug (2MB pages) ---\n");
-    m_L1D_TLB_2MB->deadlock_debug_dump(fp);
+    m_L1D_TLB_2MB->deadlock_debug_dump(fp, current_cycle);
   }
 }
 
@@ -4866,8 +4868,9 @@ void shader_core_ctx::print_tlb_stats(FILE *fp) {
   m_ldst_unit->print_tlb_stats(fp);
 }
 
-void shader_core_ctx::print_tlb_deadlock_debug(FILE *fp) {
-  m_ldst_unit->print_tlb_deadlock_debug(fp);
+void shader_core_ctx::print_tlb_deadlock_debug(FILE *fp,
+                                               unsigned long long current_cycle) {
+  m_ldst_unit->print_tlb_deadlock_debug(fp, current_cycle);
 }
 
 void shader_core_ctx::get_cache_stats(cache_stats &cs) {
@@ -5739,7 +5742,9 @@ bool simt_core_cluster::print_tlb_deadlock_debug_for_sid(FILE *fp,
   if (cid >= m_config->n_simt_cores_per_cluster || m_core[cid] == NULL)
     return false;
 
-  m_core[cid]->print_tlb_deadlock_debug(fp);
+  const unsigned long long current_cycle =
+      m_core[cid]->get_gpu()->gpu_sim_cycle + m_core[cid]->get_gpu()->gpu_tot_sim_cycle;
+  m_core[cid]->print_tlb_deadlock_debug(fp, current_cycle);
   return true;
 }
 

@@ -624,19 +624,35 @@ const warp_inst_t *trace_shader_core_ctx::get_next_inst(unsigned warp_id,
       static_cast<trace_shd_warp_t *>(m_warp[warp_id]);
   const trace_warp_inst_t *ret = m_trace_warp->get_next_trace_inst();
   if (m_trace_warp->trace_done()) {
-    bool inst_done = !m_warp[warp_id]->inst_in_pipeline();
-    bool stores_done = m_warp[warp_id]->stores_done();
-    bool writes_done = !m_scoreboard->pendingWrites(warp_id);
-    if (inst_done && stores_done && writes_done) {
-      for (unsigned t = 0; t < m_warp_size; t++) {
-        if (m_warp[warp_id]->test_active(t)) {
-          m_warp[warp_id]->set_completed(t);
-        }
-      }
-      m_barriers.warp_exit(warp_id);
-    }
+    maybe_finalize_exhausted_warp(
+        warp_id, !m_scoreboard->pendingWrites(warp_id));
   }
   return ret;
+}
+
+void trace_shader_core_ctx::maybe_finalize_exhausted_warp(
+    unsigned warp_id, bool no_pending_writes) {
+  trace_shd_warp_t *trace_warp =
+      static_cast<trace_shd_warp_t *>(m_warp[warp_id]);
+  if (!trace_warp->trace_done() || m_warp[warp_id]->done_exit()) return;
+
+  bool inst_done = !m_warp[warp_id]->inst_in_pipeline();
+  bool stores_done = m_warp[warp_id]->stores_done();
+  if (!inst_done || !stores_done || !no_pending_writes) return;
+
+  bool transitioned_to_functional_done = false;
+  if (!m_warp[warp_id]->functional_done()) {
+    for (unsigned t = 0; t < m_config->warp_size; t++) {
+      if (m_warp[warp_id]->test_active(t)) {
+        m_warp[warp_id]->set_completed(t);
+      }
+    }
+    transitioned_to_functional_done = true;
+  }
+
+  if (transitioned_to_functional_done || warp_waiting_at_barrier(warp_id)) {
+    m_barriers.warp_exit(warp_id);
+  }
 }
 
 void trace_shader_core_ctx::updateSIMTStack(unsigned warpId,
