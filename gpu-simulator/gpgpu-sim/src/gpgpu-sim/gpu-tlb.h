@@ -638,7 +638,8 @@ class tlb_mshr_table {
 
   // Statistics
   void print_stats(FILE *fp) const;
-  void deadlock_debug_dump(FILE *fp, unsigned max_entries = 8) const;
+  void deadlock_debug_dump(FILE *fp, unsigned long long current_cycle = 0,
+                           unsigned max_entries = 8) const;
 
  private:
   const unsigned m_num_entries;
@@ -756,7 +757,8 @@ class tlb_tag_array {
   void print_stats(FILE *fp) const;
 
   // Compact state dump used by GPU deadlock diagnostics.
-  void deadlock_debug_dump(FILE *fp) const;
+  void deadlock_debug_dump(FILE *fp,
+                           unsigned long long current_cycle = 0) const;
   bool has_inflight_translation() const;
 
   // Get VPN from virtual address (using bit shift for efficiency)

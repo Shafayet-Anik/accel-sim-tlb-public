@@ -1738,7 +1738,40 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         return return_status(TLB_HIT);
       }
 
-      if (m_mshrs->has_request(vpn, mf, req_key)) {
+      const bool has_same_request = m_mshrs->has_request(vpn, mf, req_key);
+
+      // Recover from orphaned L1 MSHR entries. If the L1 still tracks this VPN
+      // but L2 no longer has a cached translation or an active walk for it,
+      // re-forward the request so the backend translation state is rebuilt.
+      if (l2_probe_status == TLB_MISS &&
+          !m_page_walk_tracker.is_walk_pending(vpn)) {
+        enum tlb_request_status l2_retry_status = m_l2_tlb->access(vaddr, mf, cycle);
+
+        if (l2_retry_status == TLB_HIT) {
+          new_addr_type ppn = m_l2_tlb->get_ppn(vpn);
+          fill_from_l2(vpn, ppn, cycle);
+          m_l2_hit_count++;
+          m_mshrs->clear_entry(vpn, req_key);
+          update_stats(false, true, false, count_unique_l1_access);
+          if (mf->get_tlb_request_cycle() > 0) {
+            m_total_tlb_reservation_cycles +=
+                (cycle - mf->get_tlb_request_cycle());
+          }
+          return return_status(TLB_HIT);
+        }
+
+        if (l2_retry_status == TLB_MISS_PENDING || l2_retry_status == TLB_MISS) {
+          if (!has_same_request && !m_mshrs->full(vpn, req_key)) {
+            m_mshrs->add(vpn, mf, req_key);
+            m_mshr_hits++;
+          }
+          m_stall_count++;
+          update_stats(false, false, true, count_unique_l1_access);
+          return return_status(TLB_MISS_PENDING);
+        }
+      }
+
+      if (has_same_request) {
         m_stall_count++;
         update_stats(false, false, true, count_unique_l1_access);
         return return_status(TLB_MISS_PENDING);
@@ -2786,7 +2819,8 @@ void tlb_tag_array::print_stats(FILE *fp) const {
   print(fp);
 }
 
-void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
+void tlb_tag_array::deadlock_debug_dump(FILE *fp,
+                                        unsigned long long current_cycle) const {
   if (fp == NULL) return;
 
   const bool use_forwarded_l2_counters =
@@ -2799,10 +2833,16 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
   const unsigned long long hits = (accesses >= misses) ? (accesses - misses) : 0;
 
   fprintf(fp, "\n--- TLB Deadlock Debug: %s ---\n", m_name.c_str());
+  if (current_cycle > 0) {
+    fprintf(fp, "CurrentCycle=%llu\n", current_cycle);
+  }
   fprintf(fp, "Accesses=%llu Hits=%llu Misses=%llu Stalls=%llu\n", accesses, hits,
           misses, m_stall_count);
   fprintf(fp, "L2_Hits=%llu PortStalls=%llu MSHRFailStalls=%llu\n", m_l2_hit_count,
           m_port_stalls, m_mshr_fail_stalls);
+  fprintf(fp, "InflightTranslations=%u EvictedVPNTrackingEntries=%lu\n",
+          has_inflight_translation() ? 1 : 0,
+          (unsigned long)m_last_evicted_cycle_by_vpn.size());
 
   if (m_page_walk_config.is_enabled()) {
     fprintf(fp,
@@ -2831,9 +2871,27 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp) const {
             m_bandwidth_mgmt->get_free_ports());
   }
 
+  if (m_enable_dead_entry_stats && m_dead_entry_miss_count > 0) {
+    static const char *k_dead_entry_bin_labels[8] = {
+        "[0,99]",      "[100,999]",    "[1k,9.9k]",   "[10k,99k]",
+        "[100k,999k]", "[1M,9.9M]",    "[10M,99.9M]", "[100M,+inf)"};
+    const double dead_ratio =
+        (misses > 0) ? ((double)m_dead_entry_miss_count / (double)misses) : 0.0;
+    const double avg_delta =
+        (m_dead_entry_miss_count > 0)
+            ? ((double)m_dead_entry_delta_sum / (double)m_dead_entry_miss_count)
+            : 0.0;
+    fprintf(fp, "DeadEntryMisses=%llu DeadEntryMissRatio=%.4f AvgDeltaCycles=%.2f\n",
+            m_dead_entry_miss_count, dead_ratio, avg_delta);
+    for (unsigned i = 0; i < m_dead_entry_delta_histogram.size() && i < 8; ++i) {
+      fprintf(fp, "  DeadEntryDelta%s=%llu\n", k_dead_entry_bin_labels[i],
+              m_dead_entry_delta_histogram[i]);
+    }
+  }
+
   if (m_mshrs) {
     m_mshrs->print_stats(fp);
-    m_mshrs->deadlock_debug_dump(fp);
+    m_mshrs->deadlock_debug_dump(fp, current_cycle);
   }
 }
 
@@ -3324,7 +3382,9 @@ void tlb_mshr_table::print_stats(FILE *fp) const {
   }
 }
 
-void tlb_mshr_table::deadlock_debug_dump(FILE *fp, unsigned max_entries) const {
+void tlb_mshr_table::deadlock_debug_dump(FILE *fp,
+                                         unsigned long long current_cycle,
+                                         unsigned max_entries) const {
   if (fp == NULL) return;
 
   fprintf(fp, "  Ready response queue depth: %lu\n",
@@ -3344,11 +3404,19 @@ void tlb_mshr_table::deadlock_debug_dump(FILE *fp, unsigned max_entries) const {
          it != entry.m_list.end() && sample < 3; ++it, ++sample) {
       const mem_fetch *mf = *it;
       fprintf(fp,
-              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx}", sample,
+              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
+              sample,
               mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
               mf ? mf->get_wid() : 0,
               mf ? (unsigned long long)mf->get_pc() : 0,
-              mf ? (unsigned long long)mf->get_addr() : 0);
+              mf ? (unsigned long long)mf->get_addr() : 0,
+              mf ? mf->get_tlb_request_cycle() : 0);
+      if (mf && current_cycle > 0 && mf->get_tlb_request_cycle() > 0 &&
+          current_cycle >= mf->get_tlb_request_cycle()) {
+        fprintf(fp, " age=%llu",
+                current_cycle - mf->get_tlb_request_cycle());
+      }
+      fprintf(fp, "}");
     }
     fprintf(fp, "\n");
   }
@@ -3367,11 +3435,19 @@ void tlb_mshr_table::deadlock_debug_dump(FILE *fp, unsigned max_entries) const {
          it != entry.m_list.end() && sample < 3; ++it, ++sample) {
       const mem_fetch *mf = *it;
       fprintf(fp,
-              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx}", sample,
+              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
+              sample,
               mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
               mf ? mf->get_wid() : 0,
               mf ? (unsigned long long)mf->get_pc() : 0,
-              mf ? (unsigned long long)mf->get_addr() : 0);
+              mf ? (unsigned long long)mf->get_addr() : 0,
+              mf ? mf->get_tlb_request_cycle() : 0);
+      if (mf && current_cycle > 0 && mf->get_tlb_request_cycle() > 0 &&
+          current_cycle >= mf->get_tlb_request_cycle()) {
+        fprintf(fp, " age=%llu",
+                current_cycle - mf->get_tlb_request_cycle());
+      }
+      fprintf(fp, "}");
     }
     fprintf(fp, "\n");
   }

@@ -220,6 +220,8 @@ class trace_shader_core_ctx : public shader_core_ctx {
                                        unsigned *pc, unsigned *rpc);
   virtual const active_mask_t &get_active_mask(unsigned warp_id,
                                                const warp_inst_t *pI);
+  virtual void maybe_finalize_exhausted_warp(unsigned warp_id,
+                                             bool no_pending_writes);
   virtual void issue_warp(register_set &warp, const warp_inst_t *pI,
                           const active_mask_t &active_mask, unsigned warp_id,
                           unsigned sch_id);
