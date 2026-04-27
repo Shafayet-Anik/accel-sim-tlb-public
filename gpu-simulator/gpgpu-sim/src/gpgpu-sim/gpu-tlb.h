@@ -828,6 +828,13 @@ class tlb_tag_array {
 
   // Configuration
   std::string m_name;
+  // Cached name-prefix/substring flags (set once after m_name is finalized);
+  // avoids per-call std::string::find on the hot retry path.
+  bool m_is_l1_tlb;
+  bool m_is_l1_tlb_4kb;
+  bool m_has_l2_tlb_prefix;
+  bool m_has_shared;
+  bool m_is_l2_tlb_4kb_shared;
   tlb_config m_config;
   page_walk_config m_page_walk_config;
   latpc_config m_latpc_config;

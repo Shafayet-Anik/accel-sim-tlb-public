@@ -753,22 +753,12 @@ new_addr_type page_walk_tracker::get_vpn_mask_for_level(unsigned level) const {
   }
 }
 
-unsigned page_walk_tracker::get_page_fault_latency(new_addr_type vpn,
-                                                   page_size_t page_size) {
-  if (page_size == PAGE_2MB) {
-    if (m_resident_vpn_2mb.insert(vpn).second) {
-      m_page_faults_2mb++;
-      return m_page_fault_latency_2mb;
-    }
-    return 0;
-  }
-  if (page_size == PAGE_4KB) {
-    if (m_resident_vpn_4kb.insert(vpn).second) {
-      m_page_faults_4kb++;
-      return m_page_fault_latency_4kb;
-    }
-    return 0;
-  }
+unsigned page_walk_tracker::get_page_fault_latency(new_addr_type /*vpn*/,
+                                                   page_size_t /*page_size*/) {
+  // Page-fault latency removed: the simulator no longer charges first-touch
+  // 60K-cycle UVM-style migration latency on top of the page-walk. Matches
+  // LATPC paper's "all pages resident" experimental assumption — only the
+  // page-walk latency itself stalls the warp.
   return 0;
 }
 
@@ -1262,6 +1252,17 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
             m_name.c_str());
   }
 
+  // Cache name-derived flags now that m_name is finalized.
+  // Use compare()/raw find here so the cached-flag substitution below does not
+  // collapse these initializers into self-assignments.
+  m_is_l1_tlb = (m_name.compare(0, 8, "L1D_TLB_") == 0);
+  m_is_l1_tlb_4kb = (m_name.compare(0, 12, "L1D_TLB_4KB_") == 0);
+  m_has_l2_tlb_prefix =
+      (m_name.find(std::string("L2_TLB_")) != std::string::npos);
+  m_has_shared = (m_name.find(std::string("SHARED")) != std::string::npos);
+  m_is_l2_tlb_4kb_shared =
+      (m_name.find(std::string("L2_TLB_4KB_SHARED")) != std::string::npos);
+
   // Initialize TLB entries
   m_entries.resize(m_config.get_num_entries());
   for (unsigned i = 0; i < m_config.get_num_entries(); i++) {
@@ -1324,7 +1325,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mem_req_trace_use_gzip = false;
 
   // Optional per-L1 TLB trace (enable with ACCELSIM_L1_TLB_TRACE_FILE=<prefix>)
-  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+  const bool is_l1_tlb = m_is_l1_tlb;
   if (is_l1_tlb) {
     const char *trace_prefix = getenv("ACCELSIM_L1_TLB_TRACE_FILE");
     if (trace_prefix && trace_prefix[0] != '\0') {
@@ -1543,10 +1544,26 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
   new_addr_type vpn = get_vpn(vaddr);
-  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+
+  // Fast path for retry of an in-flight walk: shader.cc retries the same
+  // mem_fetch every cycle until the walk completes. Once L1's MSHR holds this
+  // mf and L2 hasn't filled the translation, the slow path below would only
+  // re-derive TLB_MISS_PENDING after redoing port reservation, recursive L2
+  // access, find_entry, and stat updates. Skip straight to the answer.
+  if (m_is_l1_tlb && mf != NULL && m_mshrs != NULL && m_l2_tlb != NULL) {
+    tlb_mshr_table::request_key fast_key;
+    if (m_mshrs->probe(vpn, fast_key) &&
+        m_mshrs->has_request(vpn, mf, fast_key) &&
+        m_l2_tlb->probe(vaddr) != TLB_HIT) {
+      m_stall_count++;
+      return TLB_MISS_PENDING;
+    }
+  }
+
+  const bool is_l1_tlb = m_is_l1_tlb;
   const bool is_shared_l2 =
-      m_name.find("L2_TLB_") != std::string::npos &&
-      m_name.find("SHARED") != std::string::npos;
+      m_has_l2_tlb_prefix &&
+      m_has_shared;
   enum tlb_request_status l1_classification_status = TLB_MISS;
   bool l1_classification_valid = false;
   bool count_forwarded_l2_request = false;
@@ -1621,7 +1638,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     return status;
   };
 
-  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0) {
+  if (m_stats && m_is_l1_tlb_4kb) {
     m_stats->record_unique_tlb_vpn_4kb(vpn);
   }
 
@@ -2276,9 +2293,9 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
       m_page_walk_tracker.cycle(current_cycle);
   // Track global translation-latency candidates from L2 if present; otherwise L1.
   bool track_translation_latency = false;
-  if (m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+  if (m_is_l2_tlb_4kb_shared) {
     track_translation_latency = true;
-  } else if (m_name.find("L1D_TLB_4KB_") == 0 && m_l2_tlb == NULL) {
+  } else if (m_is_l1_tlb_4kb && m_l2_tlb == NULL) {
     track_translation_latency = true;
   }
 
@@ -2306,10 +2323,10 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
           total_tlb_reservation_cycles - m_last_total_tlb_reservation_cycles;
       m_stats->m_num_tlb_reservation_cycles[m_core_id] += delta;
       if (m_stats->m_num_l2_tlb_reservation_cycles &&
-          m_name.find("L2_TLB_4KB_SHARED") != std::string::npos) {
+          m_is_l2_tlb_4kb_shared) {
         m_stats->m_num_l2_tlb_reservation_cycles[m_core_id] += delta;
       } else if (m_stats->m_num_l1_tlb_reservation_cycles &&
-                 m_name.find("L1D_TLB_4KB_") == 0) {
+                 m_is_l1_tlb_4kb) {
         m_stats->m_num_l1_tlb_reservation_cycles[m_core_id] += delta;
       }
     }
@@ -2321,7 +2338,7 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
 
   // Track L1 reservation cycles separately when L2 is present (L1 stats not
   // included in global translation latency tracking in that case).
-  if (m_stats && m_l2_tlb != NULL && m_name.find("L1D_TLB_4KB_") == 0 &&
+  if (m_stats && m_l2_tlb != NULL && m_is_l1_tlb_4kb &&
       m_stats->m_num_l1_tlb_reservation_cycles) {
     unsigned long long total_tlb_reservation_cycles =
         m_total_tlb_reservation_cycles;
@@ -2333,7 +2350,7 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
   }
 
   // Track L2 port-busy cycles separately (shared L2 only)
-  if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos &&
+  if (m_stats && m_is_l2_tlb_4kb_shared &&
       m_stats->m_num_l2_tlb_port_busy_cycles) {
     unsigned long long total_port_stalls = m_port_stalls;
     if (total_port_stalls >= m_last_total_port_stalls) {
@@ -2343,7 +2360,7 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     m_last_total_port_stalls = total_port_stalls;
   }
 
-  if (m_stats && m_name.find("L2_TLB_4KB_SHARED") != std::string::npos &&
+  if (m_stats && m_is_l2_tlb_4kb_shared &&
       m_stats->m_num_l2_tlb_mshr_fail_cycles) {
     unsigned long long total_mshr_fail_stalls = m_mshr_fail_stalls;
     if (total_mshr_fail_stalls >= m_last_total_mshr_fail_stalls) {
@@ -2353,7 +2370,7 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     m_last_total_mshr_fail_stalls = total_mshr_fail_stalls;
   }
 
-  if (m_stats && m_name.find("L1D_TLB_4KB_") == 0 &&
+  if (m_stats && m_is_l1_tlb_4kb &&
       m_stats->m_num_l1_tlb_mshr_fail_cycles) {
     unsigned long long total_mshr_fail_stalls = m_mshr_fail_stalls;
     if (total_mshr_fail_stalls >= m_last_total_mshr_fail_stalls) {
@@ -2398,7 +2415,7 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
 
 void tlb_tag_array::print(FILE *fp) const {
   // Shared TLBs are global structures, so avoid showing a misleading core id.
-  if (m_name.find("SHARED") != std::string::npos) {
+  if (m_has_shared) {
     const std::string kernel_uid =
         (m_stats ? m_stats->get_current_kernel_uid() : "");
     if (!kernel_uid.empty()) {
@@ -2414,8 +2431,8 @@ void tlb_tag_array::print(FILE *fp) const {
             m_name.c_str(), m_core_id);
   }
   const bool use_forwarded_l2_counters =
-      m_name.find("L2_TLB_") != std::string::npos &&
-      m_name.find("SHARED") != std::string::npos;
+      m_has_l2_tlb_prefix &&
+      m_has_shared;
   const unsigned long long accesses_to_print =
       use_forwarded_l2_counters ? m_forwarded_access_count : m_access_count;
   const unsigned long long hits_to_print =
@@ -2584,7 +2601,7 @@ void tlb_tag_array::print(FILE *fp) const {
 
   // Page-walk behavior is owned by lower/shared levels in hierarchical mode.
   // Hide page-walk sections in per-core L1 sample blocks to avoid confusion.
-  const bool is_l1_tlb = m_name.find("L1D_TLB_") == 0;
+  const bool is_l1_tlb = m_is_l1_tlb;
   if (m_page_walk_config.is_enabled() && !is_l1_tlb) {
     fprintf(fp, "\n--- Multi-Level Page Walk Statistics ---\n");
     fprintf(fp, "Page Table Levels: %u\n", m_page_walk_config.get_num_levels());
@@ -2808,7 +2825,7 @@ void tlb_tag_array::print(FILE *fp) const {
     m_mshrs->print_stats(fp);
   }
 
-  if (m_name.find("L1D_TLB_") == 0) {
+  if (m_is_l1_tlb) {
     fprintf(fp, "========================================\n");
   }
 
@@ -2824,8 +2841,8 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp,
   if (fp == NULL) return;
 
   const bool use_forwarded_l2_counters =
-      m_name.find("L2_TLB_") != std::string::npos &&
-      m_name.find("SHARED") != std::string::npos;
+      m_has_l2_tlb_prefix &&
+      m_has_shared;
   const unsigned long long accesses =
       use_forwarded_l2_counters ? m_forwarded_access_count : m_access_count;
   const unsigned long long misses =
@@ -3011,7 +3028,7 @@ void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,
                                  bool count_access) {
   (void)stall;
   // Update per-shader statistics if stats object exists
-  if (m_stats && m_name.find("L1D_TLB_") == 0) {
+  if (m_stats && m_is_l1_tlb) {
     if (count_access && m_stats->m_num_tlb_accesses) {
       m_stats->m_num_tlb_accesses[m_core_id]++;
     }

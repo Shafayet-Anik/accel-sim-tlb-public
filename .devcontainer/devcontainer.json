@@ -1,12 +1,18 @@
 {
     "name": "CUDA 12.8 - Accel-Sim",
     "build": {
-        "dockerfile": "Dockerfile"
+        "dockerfile": "Dockerfile",
+        "options": ["--provenance=false"]
     },
     "runArgs": [
         "--init",
-        "--platform=linux/amd64"
+        "--platform=linux/amd64",
+        "--privileged",
+        "--cap-add=SYS_PTRACE",
+        "--security-opt", "seccomp=unconfined",
+        "--volume=/sys/kernel/debug:/sys/kernel/debug"
     ],
     "workspaceFolder": "/workspaces/accel-sim-tlb",
+    "postStartCommand": "sh -c 'sysctl -w kernel.perf_event_paranoid=-1 || true; sysctl -w kernel.kptr_restrict=0 || true'",
     "postCreateCommand": "echo 'Dev container ready!'"
 }
