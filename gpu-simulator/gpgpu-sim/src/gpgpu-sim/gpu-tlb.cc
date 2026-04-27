@@ -1760,8 +1760,16 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // Recover from orphaned L1 MSHR entries. If the L1 still tracks this VPN
       // but L2 no longer has a cached translation or an active walk for it,
       // re-forward the request so the backend translation state is rebuilt.
+      // Page walks in the hierarchical path are owned by L2, so the L1's own
+      // m_page_walk_tracker is always empty here -- check the L2 backend state
+      // (its walk tracker and MSHR table) instead.
+      const bool l2_has_pending_walk =
+          m_l2_tlb->m_page_walk_tracker.is_walk_pending(vpn);
+      const bool l2_has_pending_mshr =
+          (m_l2_tlb->m_mshrs != NULL) && m_l2_tlb->m_mshrs->probe(vpn);
       if (l2_probe_status == TLB_MISS &&
-          !m_page_walk_tracker.is_walk_pending(vpn)) {
+          !l2_has_pending_walk &&
+          !l2_has_pending_mshr) {
         enum tlb_request_status l2_retry_status = m_l2_tlb->access(vaddr, mf, cycle);
 
         if (l2_retry_status == TLB_HIT) {
