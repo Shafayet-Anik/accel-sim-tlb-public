@@ -1550,13 +1550,26 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   // mf and L2 hasn't filled the translation, the slow path below would only
   // re-derive TLB_MISS_PENDING after redoing port reservation, recursive L2
   // access, find_entry, and stat updates. Skip straight to the answer.
+  //
+  // Guard: only short-circuit when L2 actually has inflight backend work for
+  // this VPN. If L2 has neither a pending walk nor a pending MSHR entry the
+  // translation was evicted after the walk completed (orphan condition). In
+  // that case fall through to the slow path so the orphan-recovery logic
+  // (below) can re-forward the request and rebuild backend state.
   if (m_is_l1_tlb && mf != NULL && m_mshrs != NULL && m_l2_tlb != NULL) {
     tlb_mshr_table::request_key fast_key;
     if (m_mshrs->probe(vpn, fast_key) &&
         m_mshrs->has_request(vpn, mf, fast_key) &&
         m_l2_tlb->probe(vaddr) != TLB_HIT) {
-      m_stall_count++;
-      return TLB_MISS_PENDING;
+      const bool l2_has_pending_walk =
+          m_l2_tlb->m_page_walk_tracker.is_walk_pending(vpn);
+      const bool l2_has_pending_mshr =
+          (m_l2_tlb->m_mshrs != NULL) && m_l2_tlb->m_mshrs->probe(vpn);
+      if (l2_has_pending_walk || l2_has_pending_mshr) {
+        m_stall_count++;
+        return TLB_MISS_PENDING;
+      }
+      // Orphan condition: fall through to slow-path recovery.
     }
   }
 
