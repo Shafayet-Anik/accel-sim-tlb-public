@@ -34,5 +34,5 @@ _app_cuda_version_*
 l1_tlb_trace/
 mem_req_trace/
 .claude/scheduled_tasks.lock
-scratch/
+
 core
