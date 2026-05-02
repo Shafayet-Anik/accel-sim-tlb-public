@@ -1958,6 +1958,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       // MSHR HIT: Merge with existing page walk
       m_mshrs->add(vpn, mf, req_key);
       m_mshr_hits++;
+      if (count_local_counter_event && m_enable_dead_entry_stats)
+        record_dead_entry_miss(vpn, cycle);
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
 
@@ -2423,6 +2425,36 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     // (ldst_unit), which will retry the TLB access next cycle
   }
 
+  // Proactive L1 MSHR orphan recovery.
+  // When a TLB port is starved (e.g., banks 0/1 always take both ports before
+  // bank 2 gets one), a pending MSHR entry can never be checked via access().
+  // Run the check here in cycle() — no port reservation needed.
+  // Case A: L2 already has the translation → fill L1 and mark MSHR ready.
+  // Case B: L2 has no walk and no MSHR → re-forward to restart the walk.
+  if (m_mshrs && m_l2_tlb != NULL) {
+    for (new_addr_type pv : m_mshrs->get_pending_vpns()) {
+      const new_addr_type pvaddr = pv << m_config.get_page_offset_bits();
+      const enum tlb_request_status l2_probe = m_l2_tlb->probe(pvaddr);
+      if (l2_probe == TLB_HIT) {
+        const new_addr_type ppn = m_l2_tlb->get_ppn(pv);
+        fill_from_l2(pv, ppn, current_cycle);
+        m_l2_hit_count++;
+        m_mshrs->mark_ready(pv);
+      } else {
+        const bool l2_has_walk =
+            m_l2_tlb->m_page_walk_tracker.is_walk_pending(pv);
+        const bool l2_has_mshr =
+            (m_l2_tlb->m_mshrs != NULL) && m_l2_tlb->m_mshrs->probe(pv);
+        if (!l2_has_walk && !l2_has_mshr) {
+          mem_fetch *orphan_mf = m_mshrs->peek_request(pv);
+          if (orphan_mf != NULL) {
+            m_l2_tlb->access(pvaddr, orphan_mf, current_cycle);
+          }
+        }
+      }
+    }
+  }
+
   // Process ready MSHR entries (release completed requests)
   if (m_mshrs) {
     while (m_mshrs->access_ready()) {
@@ -2513,9 +2545,13 @@ void tlb_tag_array::print(FILE *fp) const {
           "[0,99]",        "[100,999]",      "[1k,9.9k]",
           "[10k,99k]",     "[100k,999k]",    "[1M,9.9M]",
           "[10M,99.9M]",   "[100M,+inf)"};
+      // Denominator includes MSHR merges so L2 dead-entry ratio accounts for
+      // all tag-array misses (new walks + coalesced requests), matching L1
+      // hierarchical path behavior where dead-entry fires before the MSHR check.
+      const unsigned long long dead_denom = misses_to_print + m_mshr_hits;
       const double dead_ratio =
-          (misses_to_print > 0)
-              ? ((double)m_dead_entry_miss_count / (double)misses_to_print)
+          (dead_denom > 0)
+              ? ((double)m_dead_entry_miss_count / (double)dead_denom)
               : 0.0;
       const double avg_delta =
           (m_dead_entry_miss_count > 0)
@@ -2525,8 +2561,10 @@ void tlb_tag_array::print(FILE *fp) const {
 
       fprintf(fp, "\nDead Entry Miss Statistics:\n");
       fprintf(fp, "  DeadEntryMisses: %llu\n", m_dead_entry_miss_count);
-      fprintf(fp, "  DeadEntryMissRatio: %.4f (%.2f%% of misses)\n", dead_ratio,
-              dead_ratio * 100.0);
+      fprintf(fp, "  DeadEntryMissDenom: %llu (misses=%llu mshr_merges=%llu)\n",
+              dead_denom, misses_to_print, m_mshr_hits);
+      fprintf(fp, "  DeadEntryMissRatio: %.4f (%.2f%% of tag-array misses)\n",
+              dead_ratio, dead_ratio * 100.0);
       fprintf(fp, "  DeadEntryDeltaAvgCycles: %.2f\n", avg_delta);
       fprintf(fp, "  DeadEntryDeltaHistogram:\n");
       for (unsigned i = 0; i < m_dead_entry_delta_histogram.size() && i < 8; i++) {
@@ -2913,8 +2951,9 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp,
     static const char *k_dead_entry_bin_labels[8] = {
         "[0,99]",      "[100,999]",    "[1k,9.9k]",   "[10k,99k]",
         "[100k,999k]", "[1M,9.9M]",    "[10M,99.9M]", "[100M,+inf)"};
+    const unsigned long long dead_denom = misses + m_mshr_hits;
     const double dead_ratio =
-        (misses > 0) ? ((double)m_dead_entry_miss_count / (double)misses) : 0.0;
+        (dead_denom > 0) ? ((double)m_dead_entry_miss_count / (double)dead_denom) : 0.0;
     const double avg_delta =
         (m_dead_entry_miss_count > 0)
             ? ((double)m_dead_entry_delta_sum / (double)m_dead_entry_miss_count)
@@ -3347,6 +3386,22 @@ void tlb_mshr_table::mark_ready(new_addr_type vpn) {
     entry.m_ready = true;
     m_current_response.push_back(entry.m_walk_vpn);
   }
+}
+
+std::vector<new_addr_type> tlb_mshr_table::get_pending_vpns() const {
+  std::vector<new_addr_type> result;
+  for (const auto &kv : m_data) {
+    if (!kv.second.m_ready) {
+      result.push_back(kv.first);
+    }
+  }
+  return result;
+}
+
+mem_fetch *tlb_mshr_table::peek_request(new_addr_type vpn) const {
+  table::const_iterator iter = m_data.find(vpn);
+  if (iter == m_data.end() || iter->second.m_list.empty()) return NULL;
+  return iter->second.m_list.front();
 }
 
 mem_fetch *tlb_mshr_table::next_access() {

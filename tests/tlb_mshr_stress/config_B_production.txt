@@ -1,0 +1,4 @@
+# Config B: Real SM86 production config (matches paper baseline)
+# Purpose: 128 MB working set >> 4 MB L2 TLB → true page walks → should saturate 16 MSHRs.
+-gpgpu_dtlb_config 32:4:20:80:16:4:32:4
+-gpgpu_l2tlb_config 1024:4:80:80:128:8:16:16

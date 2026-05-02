@@ -1,0 +1,6 @@
+# Config C: Tiny L2 TLB (16 entries = 64 KB coverage)
+# Purpose: Force almost every L1 miss to become a true page walk (L2 miss).
+# Isolates the L2-hit masking hypothesis: if Config B shows 0 but Config C shows > 0,
+# then the L2 TLB was absorbing L1 misses before they could fill the L1 MSHR.
+-gpgpu_dtlb_config 32:4:20:80:16:4:32:4
+-gpgpu_l2tlb_config 16:4:80:80:16:4:16:16

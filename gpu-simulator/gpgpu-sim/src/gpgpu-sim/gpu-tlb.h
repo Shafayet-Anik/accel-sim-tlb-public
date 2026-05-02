@@ -636,6 +636,12 @@ class tlb_mshr_table {
     return m_data.size() + m_compressed_data.size();
   }
 
+  // Return all VPNs with non-ready MSHR entries (for proactive orphan recovery).
+  std::vector<new_addr_type> get_pending_vpns() const;
+
+  // Return first mem_fetch for a VPN without removing it (for orphan re-forward).
+  mem_fetch *peek_request(new_addr_type vpn) const;
+
   // Statistics
   void print_stats(FILE *fp) const;
   void deadlock_debug_dump(FILE *fp, unsigned long long current_cycle = 0,
