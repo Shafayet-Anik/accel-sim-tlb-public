@@ -798,6 +798,15 @@ class tlb_tag_array {
   // Check if TLB is full
   bool is_full() const;
 
+  // L2 MSHR occupancy fraction [0,1]; walks down to L2 if called on L1
+  float get_l2_tlb_mshr_occupancy_fraction() const {
+    if (m_l2_tlb != nullptr)
+      return m_l2_tlb->get_l2_tlb_mshr_occupancy_fraction();
+    if (!m_mshrs) return 0.0f;
+    unsigned cap = m_config.get_mshr_entries();
+    return cap > 0 ? (float)m_mshrs->get_num_entries() / (float)cap : 0.0f;
+  }
+
  private:
   // Set-associative helper functions
   unsigned get_set_index(new_addr_type vpn) const {

@@ -194,6 +194,8 @@ void shader_core_ctx::create_schedulers() {
       sched_config.find("lrr") != std::string::npos ? CONCRETE_SCHEDULER_LRR
       : sched_config.find("two_level_active") != std::string::npos
           ? CONCRETE_SCHEDULER_TWO_LEVEL_ACTIVE
+      : sched_config.find("burst_aware_tlb") != std::string::npos
+          ? CONCRETE_SCHEDULER_BURST_AWARE_TLB
       : sched_config.find("gto") != std::string::npos ? CONCRETE_SCHEDULER_GTO
       : sched_config.find("rrr") != std::string::npos ? CONCRETE_SCHEDULER_RRR
       : sched_config.find("old") != std::string::npos
@@ -252,6 +254,14 @@ void shader_core_ctx::create_schedulers() {
             &m_pipeline_reg[ID_OC_SFU], &m_pipeline_reg[ID_OC_INT],
             &m_pipeline_reg[ID_OC_TENSOR_CORE], m_specilized_dispatch_reg,
             &m_pipeline_reg[ID_OC_MEM], i, m_config->gpgpu_scheduler_string));
+        break;
+      case CONCRETE_SCHEDULER_BURST_AWARE_TLB:
+        schedulers.push_back(new burst_aware_tlb_scheduler(
+            m_stats, this, m_scoreboard, m_simt_stack, &m_warp,
+            &m_pipeline_reg[ID_OC_SP], &m_pipeline_reg[ID_OC_DP],
+            &m_pipeline_reg[ID_OC_SFU], &m_pipeline_reg[ID_OC_INT],
+            &m_pipeline_reg[ID_OC_TENSOR_CORE], m_specilized_dispatch_reg,
+            &m_pipeline_reg[ID_OC_MEM], i, 100, 500));
         break;
       default:
         abort();
@@ -494,6 +504,10 @@ shader_core_ctx::shader_core_ctx(class gpgpu_sim *gpu,
   m_last_inst_gpu_sim_cycle = 0;
   m_last_inst_gpu_tot_sim_cycle = 0;
 
+  m_tlb_miss_window_count = 0;
+  m_tlb_miss_window_start = 0;
+  m_tlb_burst_score = 0.0f;
+
   // Jin: for concurrent kernels on a SM
   m_occupied_n_threads = 0;
   m_occupied_shmem = 0;
@@ -612,6 +626,28 @@ float shader_core_ctx::get_current_occupancy(unsigned long long &active,
   } else {
     return 0;
   }
+}
+
+void shader_core_ctx::record_tlb_miss_for_burst_detector(
+    unsigned long long cycle) {
+  if (m_tlb_miss_window_start == 0) {
+    m_tlb_miss_window_start = cycle;
+  }
+  if (cycle - m_tlb_miss_window_start >= k_burst_window) {
+    float window_rate =
+        (float)m_tlb_miss_window_count / (float)k_burst_window;
+    m_tlb_burst_score = 0.7f * m_tlb_burst_score + 0.3f * window_rate;
+    m_tlb_miss_window_count = 0;
+    m_tlb_miss_window_start = cycle;
+  }
+  m_tlb_miss_window_count++;
+}
+
+float shader_core_ctx::get_l2_tlb_mshr_occupancy() const {
+  if (!m_ldst_unit) return 0.0f;
+  tlb_tag_array *l1_tlb = m_ldst_unit->get_L1D_TLB();
+  if (!l1_tlb) return 0.0f;
+  return l1_tlb->get_l2_tlb_mshr_occupancy_fraction();
 }
 
 void shader_core_stats::print(FILE *fout) const {
@@ -1910,6 +1946,52 @@ void oldest_scheduler::order_warps() {
                     scheduler_unit::sort_warps_by_oldest_dynamic_id);
 }
 
+void burst_aware_tlb_scheduler::order_warps() {
+  // Get the GTO ordering as the base priority
+  std::vector<shd_warp_t *> gto_ordered;
+  order_by_priority(gto_ordered, m_supervised_warps, m_last_supervised_issued,
+                    m_supervised_warps.size(), ORDERING_GREEDY_THEN_PRIORITY_FUNC,
+                    scheduler_unit::sort_warps_by_oldest_dynamic_id);
+
+  // Check burst and backpressure conditions
+  float burst_score = m_shader->get_tlb_burst_score();
+  float mshr_occ = m_shader->get_l2_tlb_mshr_occupancy();
+  bool apply_stagger = (burst_score > shader_core_ctx::k_burst_threshold) &&
+                       (mshr_occ > shader_core_ctx::k_mshr_pressure_hwm);
+
+  // Decrement stagger timers and apply new stagger if needed
+  for (shd_warp_t *w : gto_ordered) {
+    if (w->m_tlb_stagger_remaining > 0) {
+      w->m_tlb_stagger_remaining--;
+    }
+    // Force-promote aged-out warps
+    if (w->m_tlb_aging_counter >= m_max_aging) {
+      w->m_tlb_stagger_remaining = 0;
+      w->m_tlb_aging_counter = 0;
+    }
+    // Apply stagger to all warps when burst + pressure detected
+    if (apply_stagger && w->m_tlb_stagger_remaining == 0) {
+      w->m_tlb_stagger_remaining = m_stagger_cycles;
+      w->m_tlb_aging_counter = 0;
+    }
+  }
+
+  // Build prioritized list: ready warps first, staggered warps at end
+  m_next_cycle_prioritized_warps.clear();
+  std::vector<shd_warp_t *> staggered;
+  for (shd_warp_t *w : gto_ordered) {
+    if (w->m_tlb_stagger_remaining > 0) {
+      w->m_tlb_aging_counter++;
+      staggered.push_back(w);
+    } else {
+      m_next_cycle_prioritized_warps.push_back(w);
+    }
+  }
+  for (shd_warp_t *w : staggered) {
+    m_next_cycle_prioritized_warps.push_back(w);
+  }
+}
+
 void two_level_active_scheduler::do_on_warp_issued(
     unsigned warp_id, unsigned num_issued,
     const std::vector<shd_warp_t *>::const_iterator &prioritized_iter) {
@@ -2497,6 +2579,8 @@ void ldst_unit::L1_latency_queue_cycle() {
           break;
       }
     }
+    m_core->record_tlb_miss_for_burst_detector(
+        m_core->get_gpu()->gpu_sim_cycle + m_core->get_gpu()->gpu_tot_sim_cycle);
   };
 
   for (unsigned int j = 0; j < m_config->m_L1D_config.l1_banks; j++) {

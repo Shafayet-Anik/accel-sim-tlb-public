@@ -118,6 +118,8 @@ class shd_warp_t {
     m_warp_id = (unsigned)-1;
     m_dynamic_warp_id = (unsigned)-1;
     n_completed = m_warp_size;
+    m_tlb_stagger_remaining = 0;
+    m_tlb_aging_counter = 0;
     m_n_atomic = 0;
     m_membar = false;
     m_done_exit = true;
@@ -151,6 +153,8 @@ class shd_warp_t {
     m_streamID = streamID;
     m_cta_id = cta_id;
     m_warp_id = wid;
+    m_tlb_stagger_remaining = 0;
+    m_tlb_aging_counter = 0;
     m_dynamic_warp_id = dynamic_warp_id;
     m_next_pc = start_pc;
     assert(n_completed >= active.count());
@@ -333,6 +337,11 @@ class shd_warp_t {
   unsigned int m_cdp_latency;
   bool m_cdp_dummy;
 
+  // Burst-Aware TLB scheduler per-warp state
+ public:
+  unsigned m_tlb_stagger_remaining;  // stagger cycles still to wait
+  unsigned m_tlb_aging_counter;      // total cycles delayed (fairness)
+
   // Ni: LDGDEPBAR barrier support
  public:
   unsigned int m_ldgdepbar_id;  // LDGDEPBAR barrier ID
@@ -381,6 +390,7 @@ enum concrete_scheduler {
   CONCRETE_SCHEDULER_RRR,
   CONCRETE_SCHEDULER_WARP_LIMITING,
   CONCRETE_SCHEDULER_OLDEST_FIRST,
+  CONCRETE_SCHEDULER_BURST_AWARE_TLB,
   NUM_CONCRETE_SCHEDULERS
 };
 
@@ -555,6 +565,33 @@ class gto_scheduler : public scheduler_unit {
   virtual void done_adding_supervised_warps() {
     m_last_supervised_issued = m_supervised_warps.begin();
   }
+};
+
+class burst_aware_tlb_scheduler : public scheduler_unit {
+ public:
+  burst_aware_tlb_scheduler(shader_core_stats *stats, shader_core_ctx *shader,
+                             Scoreboard *scoreboard, simt_stack **simt,
+                             std::vector<shd_warp_t *> *warp,
+                             register_set *sp_out, register_set *dp_out,
+                             register_set *sfu_out, register_set *int_out,
+                             register_set *tensor_core_out,
+                             std::vector<register_set *> &spec_cores_out,
+                             register_set *mem_out, int id,
+                             unsigned stagger_cycles, unsigned max_aging)
+      : scheduler_unit(stats, shader, scoreboard, simt, warp, sp_out, dp_out,
+                       sfu_out, int_out, tensor_core_out, spec_cores_out,
+                       mem_out, id),
+        m_stagger_cycles(stagger_cycles),
+        m_max_aging(max_aging) {}
+  virtual ~burst_aware_tlb_scheduler() {}
+  virtual void order_warps();
+  virtual void done_adding_supervised_warps() {
+    m_last_supervised_issued = m_supervised_warps.begin();
+  }
+
+ private:
+  unsigned m_stagger_cycles;
+  unsigned m_max_aging;
 };
 
 class oldest_scheduler : public scheduler_unit {
@@ -2796,6 +2833,19 @@ class shader_core_ctx : public core_t {
   unsigned int m_occupied_ctas;
   std::bitset<MAX_THREAD_PER_SM> m_occupied_hwtid;
   std::map<unsigned int, unsigned int> m_occupied_cta_to_hwtid;
+
+  // Burst-Aware TLB Scheduler state (per SM)
+  unsigned long long m_tlb_miss_window_count;
+  unsigned long long m_tlb_miss_window_start;
+  float m_tlb_burst_score;
+  static const unsigned k_burst_window = 500;
+
+ public:
+  static constexpr float k_burst_threshold = 0.1f;
+  static constexpr float k_mshr_pressure_hwm = 0.75f;
+  void record_tlb_miss_for_burst_detector(unsigned long long cycle);
+  float get_tlb_burst_score() const { return m_tlb_burst_score; }
+  float get_l2_tlb_mshr_occupancy() const;
 };
 
 class exec_shader_core_ctx : public shader_core_ctx {
