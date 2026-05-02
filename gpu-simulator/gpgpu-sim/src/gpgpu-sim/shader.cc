@@ -1968,11 +1968,13 @@ void burst_aware_tlb_scheduler::order_warps() {
     if (w->m_tlb_aging_counter >= m_max_aging) {
       w->m_tlb_stagger_remaining = 0;
       w->m_tlb_aging_counter = 0;
+      m_stagger_aging_release_count++;
     }
     // Apply stagger to all warps when burst + pressure detected
     if (apply_stagger && w->m_tlb_stagger_remaining == 0) {
       w->m_tlb_stagger_remaining = m_stagger_cycles;
       w->m_tlb_aging_counter = 0;
+      m_stagger_applied_count++;
     }
   }
 
@@ -4950,6 +4952,21 @@ void shader_core_ctx::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
 
 void shader_core_ctx::print_tlb_stats(FILE *fp) {
   m_ldst_unit->print_tlb_stats(fp);
+  unsigned long long total_stagger = 0, total_aging = 0;
+  for (scheduler_unit *s : schedulers) {
+    burst_aware_tlb_scheduler *b =
+        dynamic_cast<burst_aware_tlb_scheduler *>(s);
+    if (b) {
+      total_stagger += b->get_stagger_applied_count();
+      total_aging += b->get_stagger_aging_release_count();
+    }
+  }
+  if (total_stagger > 0 || total_aging > 0) {
+    fprintf(fp, "\n--- Burst-Aware TLB Scheduler ---\n");
+    fprintf(fp, "BurstStaggerApplied: %llu\n", total_stagger);
+    fprintf(fp, "BurstAgingRelease:   %llu\n", total_aging);
+    fprintf(fp, "BurstScore:          %.6f\n", m_tlb_burst_score);
+  }
 }
 
 void shader_core_ctx::print_tlb_deadlock_debug(FILE *fp,

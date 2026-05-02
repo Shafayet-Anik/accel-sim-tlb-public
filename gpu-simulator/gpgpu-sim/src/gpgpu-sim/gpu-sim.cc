@@ -442,6 +442,11 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "Enable dead-entry miss statistics and tracking in TLBs",
                          "1");
 
+  option_parser_register(opp, "-gpgpu_dead_entry_protection", OPT_BOOL,
+                         &m_dead_entry_protection,
+                         "O3: protect dead-entry re-installs from immediate eviction",
+                         "0");
+
   option_parser_register(
       opp, "-gpgpu_latpc_config", OPT_CSTR, &m_latpc_config.m_config_string,
       "LatPC model config {base|latpc|on|<entries>:<assoc>:<pc_shift>:<max_adjust>}",
@@ -1028,6 +1033,7 @@ void exec_gpgpu_sim::createSIMTCluster() {
     m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
                                        m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
+    m_L2_TLB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1044,6 +1050,7 @@ void exec_gpgpu_sim::createSIMTCluster() {
         m_shader_config->m_page_fault_latency_4kb,
         m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
+    m_L2_TLB_2MB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1073,6 +1080,7 @@ void sst_gpgpu_sim::createSIMTCluster() {
     m_L2_TLB->set_page_fault_latencies(m_shader_config->m_page_fault_latency_4kb,
                                        m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
+    m_L2_TLB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1089,6 +1097,7 @@ void sst_gpgpu_sim::createSIMTCluster() {
         m_shader_config->m_page_fault_latency_4kb,
         m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
+    m_L2_TLB_2MB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];

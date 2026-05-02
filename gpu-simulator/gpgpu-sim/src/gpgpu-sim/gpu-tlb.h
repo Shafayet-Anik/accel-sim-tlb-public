@@ -76,12 +76,14 @@ struct tlb_entry {
     m_vpn = 0;
     m_ppn = 0;
     m_last_access_time = 0;
+    m_protect_until_cycle = 0;
   }
 
   bool m_valid;
   new_addr_type m_vpn;           // Virtual Page Number
   new_addr_type m_ppn;           // Physical Page Number
-  unsigned long long m_last_access_time;  // For LRU replacement
+  unsigned long long m_last_access_time;   // For LRU replacement
+  unsigned long long m_protect_until_cycle; // Dead-entry eviction protection
 };
 
 // TLB configuration class
@@ -740,6 +742,9 @@ class tlb_tag_array {
   void set_dead_entry_stats_enabled(bool enabled) {
     m_enable_dead_entry_stats = enabled;
   }
+  void set_dead_entry_protection_enabled(bool enabled) {
+    m_enable_dead_entry_protection = enabled;
+  }
 
   // Main access interface
   enum tlb_request_status access(new_addr_type vaddr, mem_fetch *mf,
@@ -824,12 +829,16 @@ class tlb_tag_array {
   // Find entry for given VPN
   int find_entry(new_addr_type vpn) const;
 
-  // Find LRU entry for eviction (now takes VPN for set selection)
-  unsigned find_lru_entry(new_addr_type vpn) const;
+  // Find LRU entry for eviction; skips protected entries when possible
+  unsigned find_lru_entry(new_addr_type vpn, unsigned long long cycle) const;
+  void bloom_insert(new_addr_type vpn);
+  bool bloom_query(new_addr_type vpn);
+  void bloom_reset(unsigned long long cycle);
 
-  // Allocate a new entry
+  // Allocate a new entry; is_dead_entry_completion marks that this install
+  // is completing a dead-entry miss walk (eligible for O3 protection).
   void allocate_entry(new_addr_type vpn, new_addr_type ppn,
-                      unsigned long long cycle);
+                      unsigned long long cycle, bool is_dead_entry_completion);
 
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
@@ -917,11 +926,33 @@ class tlb_tag_array {
   unsigned long long m_last_total_tlb_reservation_cycles;
   unsigned long long m_last_total_port_stalls;
   unsigned long long m_last_total_mshr_fail_stalls;
-  std::map<new_addr_type, unsigned long long> m_last_evicted_cycle_by_vpn;
+  // Bloom filter for dead-entry eviction detection.
+  // Hardware cost: 2048 bits = 256 bytes + 3 hash functions (XOR/multiply).
+  // No false negatives: every evicted VPN is always detected on re-access.
+  // False positives: some non-evicted VPNs are flagged — harmless (extra protection).
+  // Standard Bloom filter for dead-entry eviction detection.
+  // 8192 bits (1 KB) + 3 hash functions → ~3% FP rate at 1024 inserts.
+  // Periodic reset every k_bloom_reset_interval cycles clears cold accumulation.
+  // No deletion: avoids false negatives from concurrent walk completion races.
+  static const unsigned k_bloom_bits          = 8192;  // must be power of 2
+  static const unsigned k_bloom_k             = 3;
+  static const unsigned k_bloom_reset_interval = 500000;
+  std::vector<uint64_t> m_bloom_bits;       // heap-allocated, size k_bloom_bits/64
+  unsigned long long m_bloom_last_reset;
+  unsigned long long m_bloom_inserts;
+  unsigned long long m_bloom_queries;
+  unsigned long long m_bloom_hits;
+  unsigned long long m_bloom_resets;
+
   bool m_enable_dead_entry_stats;
   unsigned long long m_dead_entry_miss_count;
   unsigned long long m_dead_entry_delta_sum;
   std::vector<unsigned long long> m_dead_entry_delta_histogram;
+
+  // O3: dead-entry eviction protection
+  bool m_enable_dead_entry_protection;
+  unsigned long long m_dead_entry_protection_skip_count;
+  static const unsigned k_dead_entry_protect_cycles = 500000;
 
   // Temporal miss arrival sampling (L2 only)
   unsigned long long m_last_sample_cycle;

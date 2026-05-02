@@ -592,6 +592,16 @@ class burst_aware_tlb_scheduler : public scheduler_unit {
  private:
   unsigned m_stagger_cycles;
   unsigned m_max_aging;
+  unsigned long long m_stagger_applied_count = 0;
+  unsigned long long m_stagger_aging_release_count = 0;
+
+ public:
+  unsigned long long get_stagger_applied_count() const {
+    return m_stagger_applied_count;
+  }
+  unsigned long long get_stagger_aging_release_count() const {
+    return m_stagger_aging_release_count;
+  }
 };
 
 class oldest_scheduler : public scheduler_unit {
@@ -1595,6 +1605,7 @@ class shader_core_config : public core_config {
     m_page_fault_latency_4kb = 0;
     m_page_fault_latency_2mb = 0;
     m_enable_dead_entry_stats = true;
+    m_dead_entry_protection = false;
   }
 
   void init() {
@@ -1745,6 +1756,7 @@ class shader_core_config : public core_config {
   unsigned m_page_fault_latency_4kb;         // Extra PF latency for 4KB pages
   unsigned m_page_fault_latency_2mb;         // Extra PF latency for 2MB pages
   bool m_enable_dead_entry_stats;            // Enable dead-entry miss accounting
+  bool m_dead_entry_protection;              // O3: protect dead-entry re-installs
 
   bool gpgpu_dwf_reg_bankconflict;
 

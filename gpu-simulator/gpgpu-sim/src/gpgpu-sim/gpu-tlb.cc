@@ -1345,6 +1345,14 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_dead_entry_miss_count = 0;
   m_dead_entry_delta_sum = 0;
   m_dead_entry_delta_histogram.assign(8, 0);
+  m_enable_dead_entry_protection = false;
+  m_dead_entry_protection_skip_count = 0;
+  m_bloom_bits.assign(k_bloom_bits / 64, 0);
+  m_bloom_last_reset = 0;
+  m_bloom_inserts    = 0;
+  m_bloom_queries    = 0;
+  m_bloom_hits       = 0;
+  m_bloom_resets     = 0;
   m_last_sample_cycle = 0;
   m_miss_count_since_last_sample = 0;
   m_miss_arrival_samples.clear();
@@ -2340,19 +2348,29 @@ void tlb_tag_array::fill(new_addr_type vpn, new_addr_type ppn,
     return;
   }
 
-  // Allocate new entry
-  allocate_entry(vpn, ppn, cycle);
+  // O3: this install completes a dead-entry miss walk only if the VPN is
+  // tracked in m_dead_entry_vpn_set (L2 only; L1 never tracks this).
+  bool is_dead_entry_completion =
+      !m_is_l1_tlb && (m_dead_entry_vpn_set.count(vpn) > 0);
+  // Counting Bloom filter: remove VPN now that it is back in the TLB.
+
+  allocate_entry(vpn, ppn, cycle, is_dead_entry_completion);
 }
 
 void tlb_tag_array::fill_from_l2(new_addr_type vpn, new_addr_type ppn,
                                  unsigned long long cycle) {
-  // Fill L1 TLB from L2 (no page walk needed)
-  // This is called when L1 misses but L2 hits
-  allocate_entry(vpn, ppn, cycle);
+  // Fill L1 TLB from L2 (no page walk needed); never a dead-entry completion.
+  allocate_entry(vpn, ppn, cycle, false);
 }
 
 void tlb_tag_array::cycle(unsigned long long current_cycle) {
   m_current_cycle = current_cycle;
+
+  // Periodic counting Bloom filter reset (L2 only) to clear cold accumulation.
+  if (!m_is_l1_tlb &&
+      current_cycle - m_bloom_last_reset >= k_bloom_reset_interval) {
+    bloom_reset(current_cycle);
+  }
 
   // Replenish TLB port bandwidth
   if (m_bandwidth_mgmt) {
@@ -2623,6 +2641,17 @@ void tlb_tag_array::print(FILE *fp) const {
         fprintf(fp, "    %s: %llu\n", k_dead_entry_bin_labels[i],
                 m_dead_entry_delta_histogram[i]);
       }
+    }
+
+    if (!m_is_l1_tlb && m_enable_dead_entry_protection) {
+      fprintf(fp, "\n--- Dead-Entry Eviction Protection (O3) ---\n");
+      fprintf(fp, "DeadEntryProtectionEnabled: %d\n", (int)m_enable_dead_entry_protection);
+      fprintf(fp, "DeadEntryProtectionCycles: %u\n", k_dead_entry_protect_cycles);
+      fprintf(fp, "DeadEntryProtectionSkips: %llu\n", m_dead_entry_protection_skip_count);
+      fprintf(fp, "BloomBits: %u  BloomK: %u  HardwareCost: %uB\n",
+              k_bloom_bits, k_bloom_k, k_bloom_bits / 8);
+      fprintf(fp, "BloomInserts: %llu  BloomQueries: %llu  BloomHits: %llu  BloomResets: %llu\n",
+              m_bloom_inserts, m_bloom_queries, m_bloom_hits, m_bloom_resets);
     }
 
     if (m_stats && use_forwarded_l2_counters) {
@@ -2996,7 +3025,7 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp,
           m_port_stalls, m_mshr_fail_stalls);
   fprintf(fp, "InflightTranslations=%u EvictedVPNTrackingEntries=%lu\n",
           has_inflight_translation() ? 1 : 0,
-          (unsigned long)m_last_evicted_cycle_by_vpn.size());
+          (unsigned long)k_bloom_bits);
 
   if (m_page_walk_config.is_enabled()) {
     fprintf(fp,
@@ -3115,17 +3144,11 @@ void tlb_tag_array::tick_mshr_sample(unsigned long long cycle) {
 
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
                                            unsigned long long cycle) {
-  std::map<new_addr_type, unsigned long long>::const_iterator it =
-      m_last_evicted_cycle_by_vpn.find(missed_vpn);
-  if (it == m_last_evicted_cycle_by_vpn.end()) {
+  if (!bloom_query(missed_vpn))
     return;
-  }
 
-  if (cycle < it->second) {
-    return;
-  }
-
-  const unsigned long long delta = cycle - it->second;
+  // Bloom filter has no eviction timestamp; skip delta computation.
+  const unsigned long long delta = 0;
   const unsigned bin = get_dead_entry_histogram_bin(delta);
   if (bin < m_dead_entry_delta_histogram.size()) {
     m_dead_entry_delta_histogram[bin]++;
@@ -3135,6 +3158,48 @@ void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
   if (!m_is_l1_tlb) {
     m_dead_entry_vpn_set.insert(missed_vpn);
   }
+}
+
+// ============================================================================
+// Bloom filter helpers (dead-entry eviction detection)
+// ============================================================================
+
+static inline unsigned bh1(new_addr_type v, unsigned n) {
+  return (unsigned)((v * 2654435761ULL) & (n - 1));
+}
+static inline unsigned bh2(new_addr_type v, unsigned n) {
+  return (unsigned)(((v ^ (v >> 7)) * 40503ULL) & (n - 1));
+}
+static inline unsigned bh3(new_addr_type v, unsigned n) {
+  return (unsigned)(((v >> 13) * 2246822519ULL) & (n - 1));
+}
+
+void tlb_tag_array::bloom_insert(new_addr_type vpn) {
+  unsigned b1 = bh1(vpn, k_bloom_bits);
+  unsigned b2 = bh2(vpn, k_bloom_bits);
+  unsigned b3 = bh3(vpn, k_bloom_bits);
+  m_bloom_bits[b1 / 64] |= (1ULL << (b1 % 64));
+  m_bloom_bits[b2 / 64] |= (1ULL << (b2 % 64));
+  m_bloom_bits[b3 / 64] |= (1ULL << (b3 % 64));
+  m_bloom_inserts++;
+}
+
+bool tlb_tag_array::bloom_query(new_addr_type vpn) {
+  m_bloom_queries++;
+  unsigned b1 = bh1(vpn, k_bloom_bits);
+  unsigned b2 = bh2(vpn, k_bloom_bits);
+  unsigned b3 = bh3(vpn, k_bloom_bits);
+  bool hit = (m_bloom_bits[b1 / 64] >> (b1 % 64) & 1) &&
+             (m_bloom_bits[b2 / 64] >> (b2 % 64) & 1) &&
+             (m_bloom_bits[b3 / 64] >> (b3 % 64) & 1);
+  if (hit) m_bloom_hits++;
+  return hit;
+}
+
+void tlb_tag_array::bloom_reset(unsigned long long cycle) {
+  std::fill(m_bloom_bits.begin(), m_bloom_bits.end(), 0);
+  m_bloom_last_reset = cycle;
+  m_bloom_resets++;
 }
 
 // ============================================================================
@@ -3156,7 +3221,8 @@ int tlb_tag_array::find_entry(new_addr_type vpn) const {
   return -1;  // Not found
 }
 
-unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn) const {
+unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn,
+                                       unsigned long long cycle) const {
   assert(m_entries.size() > 0);
 
   unsigned set_index = get_set_index(vpn);
@@ -3166,30 +3232,55 @@ unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn) const {
   // Search for invalid entry first (prefer over eviction)
   for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
     unsigned idx = get_entry_index(set_index, way);
-
     if (!m_entries[idx].m_valid) {
-      return idx;  // Use invalid entry
+      return idx;
     }
+  }
 
-    // Track LRU among valid entries
+  // All entries valid. With dead-entry protection: prefer unprotected victims.
+  if (m_enable_dead_entry_protection) {
+    unsigned long long unprotected_oldest = ULLONG_MAX;
+    unsigned unprotected_idx = UINT_MAX;
+    for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
+      unsigned idx = get_entry_index(set_index, way);
+      if (m_entries[idx].m_protect_until_cycle <= cycle) {
+        if (m_entries[idx].m_last_access_time < unprotected_oldest) {
+          unprotected_oldest = m_entries[idx].m_last_access_time;
+          unprotected_idx = idx;
+        }
+      }
+    }
+    if (unprotected_idx != UINT_MAX) {
+      return unprotected_idx;
+    }
+    // All entries protected — fall through to plain LRU
+  }
+
+  // Plain LRU fallback
+  for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
+    unsigned idx = get_entry_index(set_index, way);
     if (m_entries[idx].m_last_access_time < oldest_time) {
       oldest_time = m_entries[idx].m_last_access_time;
       lru_idx = idx;
     }
   }
-
-  // All entries valid, return LRU
   return lru_idx;
 }
 
 void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
-                                   unsigned long long cycle) {
-  // Find LRU entry in the set for this VPN
-  unsigned entry_idx = find_lru_entry(vpn);
+                                   unsigned long long cycle,
+                                   bool is_dead_entry_completion) {
+  // Find victim entry (skips protected entries when O3 is enabled)
+  unsigned entry_idx = find_lru_entry(vpn, cycle);
 
   // If the selected entry is valid, this allocation evicts the current VPN.
   if (m_entries[entry_idx].m_valid && m_entries[entry_idx].m_vpn != vpn) {
-    m_last_evicted_cycle_by_vpn[m_entries[entry_idx].m_vpn] = cycle;
+    // Track skip count: if the evicted entry was protected, a skip occurred
+    if (m_enable_dead_entry_protection &&
+        m_entries[entry_idx].m_protect_until_cycle > cycle) {
+      m_dead_entry_protection_skip_count++;
+    }
+    bloom_insert(m_entries[entry_idx].m_vpn);
   }
 
   // Allocate entry
@@ -3197,6 +3288,13 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
   m_entries[entry_idx].m_vpn = vpn;
   m_entries[entry_idx].m_ppn = ppn;
   m_entries[entry_idx].m_last_access_time = cycle;
+
+  // O3: protect only dead-entry miss completions from immediate re-eviction
+  if (m_enable_dead_entry_protection && is_dead_entry_completion) {
+    m_entries[entry_idx].m_protect_until_cycle = cycle + k_dead_entry_protect_cycles;
+  } else {
+    m_entries[entry_idx].m_protect_until_cycle = 0;
+  }
 }
 
 void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,

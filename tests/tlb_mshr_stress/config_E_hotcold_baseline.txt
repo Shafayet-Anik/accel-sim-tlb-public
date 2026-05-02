@@ -1,0 +1,6 @@
+# Config E: Hot/cold workload — production TLB, O3 disabled (baseline)
+# Purpose: Verify dead-entry misses appear (kernel 3 re-accesses hot VPNs
+# evicted by kernel 2). Baseline for O3 comparison.
+-gpgpu_dtlb_config 32:4:20:80:16:4:32:4
+-gpgpu_l2tlb_config 1024:4:80:80:128:8:16:16
+-gpgpu_dead_entry_protection 0
