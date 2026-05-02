@@ -2596,15 +2596,16 @@ void tlb_tag_array::print(FILE *fp) const {
               ? ((double)m_dead_entry_delta_sum /
                  (double)m_dead_entry_miss_count)
               : 0.0;
+      const char *lvl = m_is_l1_tlb ? "L1" : "L2";
 
-      fprintf(fp, "\nDead Entry Miss Statistics:\n");
-      fprintf(fp, "  DeadEntryMisses: %llu\n", m_dead_entry_miss_count);
-      fprintf(fp, "  DeadEntryMissDenom: %llu (misses=%llu mshr_merges=%llu)\n",
-              dead_denom, misses_to_print, m_mshr_hits);
-      fprintf(fp, "  DeadEntryMissRatio: %.4f (%.2f%% of tag-array misses)\n",
-              dead_ratio, dead_ratio * 100.0);
-      fprintf(fp, "  DeadEntryDeltaAvgCycles: %.2f\n", avg_delta);
-      fprintf(fp, "  DeadEntryDeltaHistogram:\n");
+      fprintf(fp, "\n%s Dead Entry Miss Statistics:\n", lvl);
+      fprintf(fp, "  %sDeadEntryMisses: %llu\n", lvl, m_dead_entry_miss_count);
+      fprintf(fp, "  %sDeadEntryMissDenom: %llu (misses=%llu mshr_merges=%llu)\n",
+              lvl, dead_denom, misses_to_print, m_mshr_hits);
+      fprintf(fp, "  %sDeadEntryMissRatio: %.4f (%.2f%% of tag-array misses)\n",
+              lvl, dead_ratio, dead_ratio * 100.0);
+      fprintf(fp, "  %sDeadEntryDeltaAvgCycles: %.2f\n", lvl, avg_delta);
+      fprintf(fp, "  %sDeadEntryDeltaHistogram:\n", lvl);
       for (unsigned i = 0; i < m_dead_entry_delta_histogram.size() && i < 8; i++) {
         fprintf(fp, "    %s: %llu\n", k_dead_entry_bin_labels[i],
                 m_dead_entry_delta_histogram[i]);
@@ -3010,10 +3011,11 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp,
         (m_dead_entry_miss_count > 0)
             ? ((double)m_dead_entry_delta_sum / (double)m_dead_entry_miss_count)
             : 0.0;
-    fprintf(fp, "DeadEntryMisses=%llu DeadEntryMissRatio=%.4f AvgDeltaCycles=%.2f\n",
-            m_dead_entry_miss_count, dead_ratio, avg_delta);
+    const char *lvl = m_is_l1_tlb ? "L1" : "L2";
+    fprintf(fp, "%sDeadEntryMisses=%llu %sDeadEntryMissRatio=%.4f %sAvgDeltaCycles=%.2f\n",
+            lvl, m_dead_entry_miss_count, lvl, dead_ratio, lvl, avg_delta);
     for (unsigned i = 0; i < m_dead_entry_delta_histogram.size() && i < 8; ++i) {
-      fprintf(fp, "  DeadEntryDelta%s=%llu\n", k_dead_entry_bin_labels[i],
+      fprintf(fp, "  %sDeadEntryDelta%s=%llu\n", lvl, k_dead_entry_bin_labels[i],
               m_dead_entry_delta_histogram[i]);
     }
   }
