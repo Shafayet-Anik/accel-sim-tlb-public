@@ -1,5 +1,0 @@
-# Config A: 1-entry MSHR, 4-entry TLB
-# Purpose: Any 2 simultaneous unique-VPN misses must trigger MSHR Alloc Fail.
-# If this config still shows 0, the counter itself is broken.
--gpgpu_dtlb_config 4:4:20:80:1:1:4:2
--gpgpu_l2tlb_config 1024:4:80:80:128:8:16:16
