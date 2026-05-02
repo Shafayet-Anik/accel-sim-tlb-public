@@ -646,6 +646,9 @@ class tlb_mshr_table {
   // Return all VPNs with non-ready MSHR entries (for proactive orphan recovery).
   std::vector<new_addr_type> get_pending_vpns() const;
 
+  // Return all currently active VPNs (for MSHR occupancy sampling).
+  std::vector<new_addr_type> get_active_vpns() const;
+
   // Return first mem_fetch for a VPN without removing it (for orphan re-forward).
   mem_fetch *peek_request(new_addr_type vpn) const;
 
@@ -822,6 +825,7 @@ class tlb_tag_array {
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
   void tick_sample(unsigned long long cycle);
+  void tick_mshr_sample(unsigned long long cycle);
   void record_dead_entry_miss(new_addr_type missed_vpn,
                               unsigned long long cycle);
   unsigned get_dead_entry_histogram_bin(unsigned long long delta) const;
@@ -914,6 +918,12 @@ class tlb_tag_array {
   unsigned long long m_last_sample_cycle;
   unsigned long long m_miss_count_since_last_sample;
   std::vector<unsigned long long> m_miss_arrival_samples;
+
+  // MSHR occupancy sampling (L2 only)
+  std::unordered_set<new_addr_type> m_dead_entry_vpn_set;
+  unsigned long long m_last_mshr_sample_cycle;
+  std::vector<unsigned> m_mshr_dead_samples;
+  std::vector<unsigned> m_mshr_live_samples;
 
   // Current cycle
   unsigned long long m_current_cycle;

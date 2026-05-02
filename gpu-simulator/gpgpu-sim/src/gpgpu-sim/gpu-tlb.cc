@@ -67,6 +67,8 @@ const char *tlb_request_status_str(enum tlb_request_status status) {
   return tlb_request_status_str[status];
 }
 
+static const unsigned k_mshr_sample_interval = 1000;
+
 // Classification view for trace analysis:
 // - TLB_MISS_PENDING is still a miss classification, while pending is state.
 static const char *tlb_trace_classification_str(enum tlb_request_status status) {
@@ -1346,6 +1348,10 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_last_sample_cycle = 0;
   m_miss_count_since_last_sample = 0;
   m_miss_arrival_samples.clear();
+  m_dead_entry_vpn_set.clear();
+  m_last_mshr_sample_cycle = 0;
+  m_mshr_dead_samples.clear();
+  m_mshr_live_samples.clear();
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
@@ -1577,6 +1583,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
   tick_sample(cycle);
+  tick_mshr_sample(cycle);
   new_addr_type vpn = get_vpn(vaddr);
 
   // Fast path for retry of an in-flight walk: shader.cc retries the same
@@ -2027,6 +2034,9 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           if (!success) {
             // Roll back the just-added MSHR entry because no walk was enqueued.
             m_mshrs->remove(vpn, mf, req_key);
+            if (!m_is_l1_tlb) {
+              m_dead_entry_vpn_set.erase(vpn);
+            }
             // Queue full, return stall status
             m_stall_count++;
             update_stats(false, false, true, count_unique_l1_access);
@@ -2457,6 +2467,9 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     // Mark MSHR entry as ready if MSHR is enabled and VPN is in MSHR
     if (m_mshrs && m_mshrs->probe(vpn)) {
       m_mshrs->mark_ready(vpn);
+      if (!m_is_l1_tlb) {
+        m_dead_entry_vpn_set.erase(vpn);
+      }
     }
 
     // Note: The waiting mem_fetch requests are handled by the caller
@@ -2937,6 +2950,18 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\n");
   }
 
+  if (!m_is_l1_tlb && !m_mshr_dead_samples.empty()) {
+    fprintf(fp, "\n--- MSHR Occupancy Sampling ---\n");
+    fprintf(fp, "MSHROccupancySamples: %zu\n", m_mshr_dead_samples.size());
+    fprintf(fp, "MSHROccupancyInterval: %u cycles\n", k_mshr_sample_interval);
+    fprintf(fp, "MSHRDeadSlotsTimeSeries:");
+    for (unsigned v : m_mshr_dead_samples) fprintf(fp, " %u", v);
+    fprintf(fp, "\n");
+    fprintf(fp, "MSHRLiveSlotsTimeSeries:");
+    for (unsigned v : m_mshr_live_samples) fprintf(fp, " %u", v);
+    fprintf(fp, "\n");
+  }
+
   if (m_is_l1_tlb) {
     fprintf(fp, "========================================\n");
   }
@@ -3070,6 +3095,24 @@ void tlb_tag_array::tick_sample(unsigned long long cycle) {
   }
 }
 
+void tlb_tag_array::tick_mshr_sample(unsigned long long cycle) {
+  if (m_is_l1_tlb || m_mshrs == nullptr) return;
+  if (m_last_mshr_sample_cycle == 0) {
+    m_last_mshr_sample_cycle = cycle;
+    return;
+  }
+  if (cycle - m_last_mshr_sample_cycle < k_mshr_sample_interval) return;
+  m_last_mshr_sample_cycle = cycle;
+
+  unsigned total = m_mshrs->get_num_entries();
+  unsigned dead = 0;
+  for (const auto &vpn : m_mshrs->get_active_vpns()) {
+    if (m_dead_entry_vpn_set.count(vpn)) dead++;
+  }
+  m_mshr_dead_samples.push_back(dead);
+  m_mshr_live_samples.push_back(total - dead);
+}
+
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
                                            unsigned long long cycle) {
   std::map<new_addr_type, unsigned long long>::const_iterator it =
@@ -3089,6 +3132,9 @@ void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
   }
   m_dead_entry_miss_count++;
   m_dead_entry_delta_sum += delta;
+  if (!m_is_l1_tlb) {
+    m_dead_entry_vpn_set.insert(missed_vpn);
+  }
 }
 
 // ============================================================================
@@ -3463,6 +3509,14 @@ std::vector<new_addr_type> tlb_mshr_table::get_pending_vpns() const {
     if (!kv.second.m_ready) {
       result.push_back(kv.first);
     }
+  }
+  return result;
+}
+
+std::vector<new_addr_type> tlb_mshr_table::get_active_vpns() const {
+  std::vector<new_addr_type> result;
+  for (const auto &kv : m_data) {
+    result.push_back(kv.first);
   }
   return result;
 }
