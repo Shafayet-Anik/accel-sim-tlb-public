@@ -111,6 +111,8 @@ class tlb_config {
     m_num_ports = UINT_MAX;
     m_port_latency = 1;
     m_port_modeling_enabled = false;
+    // Temporal miss sampling
+    m_miss_sample_interval = 1000;
   }
 
   void init(char *config);
@@ -144,6 +146,9 @@ class tlb_config {
   unsigned get_port_latency() const { return m_port_latency; }
   bool is_port_modeling_enabled() const { return m_port_modeling_enabled; }
 
+  // Temporal miss sampling accessor
+  unsigned get_miss_sample_interval() const { return m_miss_sample_interval; }
+
   char *m_config_string;
 
  private:
@@ -172,6 +177,8 @@ class tlb_config {
   unsigned m_num_ports;              // Number of parallel lookup ports
   unsigned m_port_latency;           // Cycles port remains occupied
   bool m_port_modeling_enabled;      // Whether to model port contention
+  // Temporal miss sampling
+  unsigned m_miss_sample_interval;   // Cycles per sampling window (9th config field)
 };
 
 // Page walk configuration for multi-level page tables
@@ -814,6 +821,7 @@ class tlb_tag_array {
 
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);
+  void tick_sample(unsigned long long cycle);
   void record_dead_entry_miss(new_addr_type missed_vpn,
                               unsigned long long cycle);
   unsigned get_dead_entry_histogram_bin(unsigned long long delta) const;
@@ -901,6 +909,11 @@ class tlb_tag_array {
   unsigned long long m_dead_entry_miss_count;
   unsigned long long m_dead_entry_delta_sum;
   std::vector<unsigned long long> m_dead_entry_delta_histogram;
+
+  // Temporal miss arrival sampling (L2 only)
+  unsigned long long m_last_sample_cycle;
+  unsigned long long m_miss_count_since_last_sample;
+  std::vector<unsigned long long> m_miss_arrival_samples;
 
   // Current cycle
   unsigned long long m_current_cycle;

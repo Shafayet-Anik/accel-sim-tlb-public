@@ -149,14 +149,15 @@ void tlb_config::init(char *config) {
   m_config_string = config;
 
   // Parse configuration string
-  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>]]]
+  // Format: <entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>[:<sample_interval>]]]]
   // Example: "64:4:1:100" (no MSHR, fully assoc)
   //          "64:4:1:100:16:4" (with MSHR, fully assoc)
   //          "1024:4:5:80:128:8:16" (with MSHR, 16-way set-assoc)
   //          "1024:4:5:80:128:8:16:16" (with MSHR, 16-way set-assoc, 16 ports)
-  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
+  //          "1024:4:5:80:128:8:16:16:1000" (above + temporal sampling every 1000 cycles)
+  int ntok = sscanf(config, "%u:%u:%u:%u:%u:%u:%u:%u:%u", &m_num_entries, &m_page_size_KB,
                     &m_lookup_latency, &m_miss_penalty, &m_mshr_entries, &m_mshr_max_merge,
-                    &m_num_ways, &m_num_ports);
+                    &m_num_ways, &m_num_ports, &m_miss_sample_interval);
 
   if (ntok == 4) {
     // Backward compatibility: no MSHR, fully associative
@@ -228,15 +229,44 @@ void tlb_config::init(char *config) {
     }
     m_port_modeling_enabled = true;
     m_port_latency = 1;  // Port occupied for 1 cycle per access
+  } else if (ntok == 9) {
+    // MSHR enabled, set-associative, with port modeling and temporal sampling interval
+    m_mshr_enabled = true;
+    if (m_mshr_entries == 0 || m_mshr_max_merge == 0) {
+      fprintf(stderr, "Error: MSHR entries and max_merge must be > 0\n");
+      exit_parse_error();
+    }
+    if (m_num_ways == 0) {
+      fprintf(stderr, "Error: Associativity (num_ways) must be > 0\n");
+      exit_parse_error();
+    }
+    if (m_num_entries % m_num_ways != 0) {
+      fprintf(stderr, "Error: num_entries (%u) must be divisible by associativity (%u)\n",
+              m_num_entries, m_num_ways);
+      exit_parse_error();
+    }
+    m_num_sets = m_num_entries / m_num_ways;
+    m_fully_associative = (m_num_sets == 1);
+    if (m_num_ports == 0) {
+      fprintf(stderr, "Error: Number of ports must be > 0\n");
+      exit_parse_error();
+    }
+    m_port_modeling_enabled = true;
+    m_port_latency = 1;
+    if (m_miss_sample_interval == 0) {
+      fprintf(stderr, "Error: miss_sample_interval must be > 0\n");
+      exit_parse_error();
+    }
   } else {
     fprintf(stderr,
             "Error: Invalid TLB configuration string '%s'\n"
             "Expected format: "
-            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>]]]\n"
+            "<entries>:<page_size_KB>:<lookup_latency>:<miss_penalty>[:<mshr_entries>:<mshr_max_merge>[:<associativity>[:<num_ports>[:<sample_interval>]]]]\n"
             "Example: 64:4:1:100 (fully assoc, no MSHR)\n"
             "         64:4:1:100:16:4 (fully assoc, with MSHR)\n"
             "         1024:4:5:80:128:8:16 (16-way set-assoc, with MSHR)\n"
-            "         1024:4:5:80:128:8:16:16 (16-way set-assoc, with MSHR, 16 ports)\n",
+            "         1024:4:5:80:128:8:16:16 (16-way set-assoc, with MSHR, 16 ports)\n"
+            "         1024:4:5:80:128:8:16:16:1000 (above + temporal sampling every 1000 cycles)\n",
             config);
     exit_parse_error();
   }
@@ -1313,6 +1343,9 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_dead_entry_miss_count = 0;
   m_dead_entry_delta_sum = 0;
   m_dead_entry_delta_histogram.assign(8, 0);
+  m_last_sample_cycle = 0;
+  m_miss_count_since_last_sample = 0;
+  m_miss_arrival_samples.clear();
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
@@ -1543,6 +1576,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
                                                mem_fetch *mf,
                                                unsigned long long cycle) {
   m_current_cycle = cycle;
+  tick_sample(cycle);
   new_addr_type vpn = get_vpn(vaddr);
 
   // Fast path for retry of an in-flight walk: shader.cc retries the same
@@ -1960,6 +1994,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       m_mshr_hits++;
       if (count_local_counter_event && m_enable_dead_entry_stats)
         record_dead_entry_miss(vpn, cycle);
+      if (count_local_counter_event && !is_l1_tlb)
+        m_miss_count_since_last_sample++;
       m_stall_count++;
       update_stats(false, false, true, count_unique_l1_access);
 
@@ -1975,6 +2011,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (count_local_counter_event) {
         m_miss_count++;
         if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
+        if (!is_l1_tlb) m_miss_count_since_last_sample++;
       }
 
       // Initiate page walk (parallel if enabled, otherwise sequential)
@@ -2067,6 +2104,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     if (count_local_counter_event) {
       m_miss_count++;
       if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
+      if (!is_l1_tlb) m_miss_count_since_last_sample++;
     }
 
     // Initiate page walk (parallel if enabled, otherwise sequential)
@@ -2884,6 +2922,20 @@ void tlb_tag_array::print(FILE *fp) const {
     m_mshrs->print_stats(fp);
   }
 
+  if (!m_is_l1_tlb && !m_miss_arrival_samples.empty()) {
+    fprintf(fp, "\n--- Temporal Miss Arrival Sampling ---\n");
+    fprintf(fp, "MissArrivalSamples: %zu\n", m_miss_arrival_samples.size());
+    fprintf(fp, "MissArrivalInterval: %u cycles\n",
+            m_config.get_miss_sample_interval());
+    unsigned long long sample_sum = 0;
+    for (unsigned long long v : m_miss_arrival_samples) sample_sum += v;
+    fprintf(fp, "MissArrivalSampleSum: %llu\n", sample_sum);
+    fprintf(fp, "MissArrivalTimeSeries:");
+    for (size_t i = 0; i < m_miss_arrival_samples.size(); i++)
+      fprintf(fp, " %llu", m_miss_arrival_samples[i]);
+    fprintf(fp, "\n");
+  }
+
   if (m_is_l1_tlb) {
     fprintf(fp, "========================================\n");
   }
@@ -2999,6 +3051,21 @@ unsigned tlb_tag_array::get_dead_entry_histogram_bin(
   if (delta < 10000000ULL) return 5;
   if (delta < 100000000ULL) return 6;
   return 7;
+}
+
+void tlb_tag_array::tick_sample(unsigned long long cycle) {
+  if (m_is_l1_tlb) return;
+  const unsigned interval = m_config.get_miss_sample_interval();
+  if (interval == 0) return;
+  if (m_last_sample_cycle == 0) {
+    m_last_sample_cycle = cycle;
+    return;
+  }
+  if (cycle - m_last_sample_cycle >= interval) {
+    m_miss_arrival_samples.push_back(m_miss_count_since_last_sample);
+    m_miss_count_since_last_sample = 0;
+    m_last_sample_cycle = cycle;
+  }
 }
 
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
