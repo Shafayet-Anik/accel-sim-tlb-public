@@ -1606,6 +1606,8 @@ class shader_core_config : public core_config {
     m_page_fault_latency_2mb = 0;
     m_enable_dead_entry_stats = true;
     m_dead_entry_protection = false;
+    m_dead_entry_kernel_reset = true;
+    m_default_page_size_kb = 4;
   }
 
   void init() {
@@ -1757,6 +1759,8 @@ class shader_core_config : public core_config {
   unsigned m_page_fault_latency_2mb;         // Extra PF latency for 2MB pages
   bool m_enable_dead_entry_stats;            // Enable dead-entry miss accounting
   bool m_dead_entry_protection;              // O3: protect dead-entry re-installs
+  bool m_dead_entry_kernel_reset;            // S5: clear protection marks at kernel boundary
+  unsigned m_default_page_size_kb;           // Cold-start routing when both TLBs present (4 or 2048)
 
   bool gpgpu_dwf_reg_bankconflict;
 

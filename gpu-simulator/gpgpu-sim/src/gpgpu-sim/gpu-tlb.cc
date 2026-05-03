@@ -3196,6 +3196,14 @@ bool tlb_tag_array::bloom_query(new_addr_type vpn) {
   return hit;
 }
 
+void tlb_tag_array::reset_protection_marks() {
+  if (!m_enable_dead_entry_protection) return;
+  for (auto &entry : m_entries) {
+    entry.m_protect_until_cycle = 0;
+  }
+  m_dead_entry_vpn_set.clear();
+}
+
 void tlb_tag_array::bloom_reset(unsigned long long cycle) {
   std::fill(m_bloom_bits.begin(), m_bloom_bits.end(), 0);
   m_bloom_last_reset = cycle;

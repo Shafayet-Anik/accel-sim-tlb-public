@@ -437,6 +437,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "Additional page fault latency in cycles for 2MB pages",
                          "0");
 
+  option_parser_register(opp, "-gpgpu_default_page_size", OPT_UINT32,
+                         &m_default_page_size_kb,
+                         "Default page size in KB for cold-start routing when "
+                         "both 4KB and 2MB TLBs are configured (4 or 2048)",
+                         "4");
+
   option_parser_register(opp, "-gpgpu_enable_dead_entry_stats", OPT_BOOL,
                          &m_enable_dead_entry_stats,
                          "Enable dead-entry miss statistics and tracking in TLBs",
@@ -446,6 +452,10 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          &m_dead_entry_protection,
                          "O3: protect dead-entry re-installs from immediate eviction",
                          "0");
+  option_parser_register(opp, "-gpgpu_dead_entry_kernel_reset", OPT_BOOL,
+                         &m_dead_entry_kernel_reset,
+                         "S5: clear O3 protection marks at every kernel boundary (1=enabled)",
+                         "1");
 
   option_parser_register(
       opp, "-gpgpu_latpc_config", OPT_CSTR, &m_latpc_config.m_config_string,
@@ -899,6 +909,12 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
   assert(n < m_running_kernels.size());
   printf("DEBUG: gpgpu_sim::launch finished for kernel %u\n", kinfo->get_uid());
   fflush(stdout);
+
+  if (m_shader_config->m_dead_entry_protection &&
+      m_shader_config->m_dead_entry_kernel_reset) {
+    if (m_L2_TLB) m_L2_TLB->reset_protection_marks();
+    if (m_L2_TLB_2MB) m_L2_TLB_2MB->reset_protection_marks();
+  }
 }
 
 bool gpgpu_sim::can_start_kernel() {

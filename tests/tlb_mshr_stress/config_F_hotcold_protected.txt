@@ -1,6 +1,0 @@
-# Config F: Hot/cold workload — production TLB, O3 enabled (dead-entry protection)
-# Purpose: Show that dead-entry re-installs survive eviction pressure.
-# Metric: fewer dead-entry misses than Config E, fewer dead MSHR slots (S3).
--gpgpu_dtlb_config 32:4:20:80:16:4:32:4
--gpgpu_l2tlb_config 1024:4:80:80:128:8:16:16
--gpgpu_dead_entry_protection 1

@@ -745,6 +745,7 @@ class tlb_tag_array {
   void set_dead_entry_protection_enabled(bool enabled) {
     m_enable_dead_entry_protection = enabled;
   }
+  void reset_protection_marks();
 
   // Main access interface
   enum tlb_request_status access(new_addr_type vaddr, mem_fetch *mf,

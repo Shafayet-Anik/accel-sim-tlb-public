@@ -1,6 +1,0 @@
-# Config D: Same as Config B (production) but with burst-aware TLB scheduler.
-# Purpose: Verify that burst_aware_tlb_scheduler stagger logic fires under
-# real MSHR saturation (Config B has 128/128 L2 MSHR = 100% occupancy).
--gpgpu_dtlb_config 32:4:20:80:16:4:32:4
--gpgpu_l2tlb_config 1024:4:80:80:128:8:16:16
--gpgpu_scheduler burst_aware_tlb

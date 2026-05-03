@@ -2250,31 +2250,16 @@ void ldst_unit::print_tlb_deadlock_debug(FILE *fp,
 }
 
 tlb_tag_array *ldst_unit::get_active_data_tlb(new_addr_type vaddr) const {
-  if (m_L1D_TLB == NULL) {
-    return m_L1D_TLB_2MB;
-  }
-  if (m_L1D_TLB_2MB == NULL) {
-    return m_L1D_TLB;
-  }
-
-  // If a huge-page translation exists (or is already in-flight), keep using it.
-  enum tlb_request_status huge_page_probe = m_L1D_TLB_2MB->probe(vaddr);
-  if (huge_page_probe == TLB_HIT || huge_page_probe == TLB_MISS_PENDING) {
-    return m_L1D_TLB_2MB;
-  }
-
-  // Otherwise default to 4KB translation.
-  return m_L1D_TLB;
+  if (m_L1D_TLB == NULL) return m_L1D_TLB_2MB;
+  if (m_L1D_TLB_2MB == NULL) return m_L1D_TLB;
+  // Both configured: config selects page size uniformly for all accesses.
+  return (m_config->m_default_page_size_kb == 2048) ? m_L1D_TLB_2MB : m_L1D_TLB;
 }
 
 unsigned ldst_unit::get_active_tlb_page_size_bytes() const {
-  if (m_L1D_TLB != NULL) {
-    return get_page_size_info(m_L1D_TLB->get_page_size_type()).size_bytes;
-  }
-  if (m_L1D_TLB_2MB != NULL) {
-    return get_page_size_info(m_L1D_TLB_2MB->get_page_size_type()).size_bytes;
-  }
-  return 0;
+  tlb_tag_array *tlb = get_active_data_tlb(0);
+  if (tlb == NULL) return 0;
+  return get_page_size_info(tlb->get_page_size_type()).size_bytes;
 }
 
 void ldst_unit::get_cache_stats(cache_stats &cs) {
