@@ -54,6 +54,11 @@ OBJS = $(CSRCS:%.cc=$(BUILD_DIR)/%.o)
 
 trace-driven:$(OBJS)
 
+# gpu-tlb.h and shader.h are reached through an indirect include chain that
+# makedepend doesn't follow — list them explicitly so make recompiles on change
+$(BUILD_DIR)/trace_driven.o: $(GPGPUSIM_ROOT)/src/gpgpu-sim/gpu-tlb.h \
+                              $(GPGPUSIM_ROOT)/src/gpgpu-sim/shader.h
+
 $(BUILD_DIR)/%.o: %.cc
 	$(CXX) $(OPTFLAGS) $(CXXFLAGS) -I$(CUDA_INSTALL_PATH)/include -I. -I$(GPGPUSIM_ROOT)/libcuda -I$(GPGPUSIM_ROOT)/src -c $*.cc -o $(BUILD_DIR)/$*.o
 
