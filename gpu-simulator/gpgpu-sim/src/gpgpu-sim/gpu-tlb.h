@@ -975,7 +975,9 @@ class tlb_tag_array {
   static const unsigned k_max_samples = 65536;  // cap all time-series vectors to bound memory
   unsigned long long m_last_sample_cycle;
   unsigned long long m_miss_count_since_last_sample;
+  unsigned long long m_dead_entry_count_since_last_sample;
   std::vector<unsigned long long> m_miss_arrival_samples;
+  std::vector<unsigned long long> m_dead_entry_arrival_samples;
 
   // MSHR occupancy sampling (L2 only)
   std::unordered_set<new_addr_type> m_dead_entry_vpn_set;

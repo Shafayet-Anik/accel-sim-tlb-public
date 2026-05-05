@@ -1358,7 +1358,9 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_bloom_resets     = 0;
   m_last_sample_cycle = 0;
   m_miss_count_since_last_sample = 0;
+  m_dead_entry_count_since_last_sample = 0;
   m_miss_arrival_samples.clear();
+  m_dead_entry_arrival_samples.clear();
   m_dead_entry_vpn_set.clear();
   m_last_mshr_sample_cycle = 0;
   m_mshr_dead_samples.clear();
@@ -3008,6 +3010,12 @@ void tlb_tag_array::print(FILE *fp) const {
     for (size_t i = 0; i < m_miss_arrival_samples.size(); i++)
       fprintf(fp, " %llu", m_miss_arrival_samples[i]);
     fprintf(fp, "\n");
+    if (!m_dead_entry_arrival_samples.empty()) {
+      fprintf(fp, "DeadEntryArrivalTimeSeries:");
+      for (size_t i = 0; i < m_dead_entry_arrival_samples.size(); i++)
+        fprintf(fp, " %llu", m_dead_entry_arrival_samples[i]);
+      fprintf(fp, "\n");
+    }
   }
 
   if (!m_is_l1_tlb && !m_mshr_dead_samples.empty()) {
@@ -3151,7 +3159,10 @@ void tlb_tag_array::tick_sample(unsigned long long cycle) {
   if (cycle - m_last_sample_cycle >= interval) {
     if (m_miss_arrival_samples.size() < k_max_samples)
       m_miss_arrival_samples.push_back(m_miss_count_since_last_sample);
+    if (m_dead_entry_arrival_samples.size() < k_max_samples)
+      m_dead_entry_arrival_samples.push_back(m_dead_entry_count_since_last_sample);
     m_miss_count_since_last_sample = 0;
+    m_dead_entry_count_since_last_sample = 0;
     m_last_sample_cycle = cycle;
   }
 }
@@ -3191,6 +3202,7 @@ void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
   m_dead_entry_delta_sum += delta;
   if (!m_is_l1_tlb) {
     m_dead_entry_vpn_set.insert(missed_vpn);
+    m_dead_entry_count_since_last_sample++;
   }
 }
 
