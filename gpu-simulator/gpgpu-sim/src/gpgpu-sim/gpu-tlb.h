@@ -279,6 +279,14 @@ struct page_walk_request {
   mem_fetch *mf;                   // Associated memory fetch
   unsigned long long enqueue_cycle; // Cycle when enqueued
   unsigned priority;               // Priority for scheduling (higher = more urgent)
+  std::vector<new_addr_type> latp_fill_vpns; // Demand+prefetch VPNs satisfied by this walk
+};
+
+struct completed_page_walk {
+  completed_page_walk() : walk_vpn(0) {}
+
+  new_addr_type walk_vpn;                // VPN token used to release the MSHR entry
+  std::vector<new_addr_type> fill_vpns;  // All VPNs returned by this PTW
 };
 
 // Page walk queue - manages pending page walk requests
@@ -397,7 +405,9 @@ class page_walk_tracker {
                                 unsigned long long start_cycle,
                                 const page_walk_config &config,
                                 page_size_t page_size = PAGE_4KB,
-                                unsigned latpc_extra_latency = 0);
+                                unsigned latpc_extra_latency = 0,
+                                const latpc_regularity_info &latp_info =
+                                    latpc_regularity_info());
 
   // Add a request to an existing pending walk
   void add_pending_request(new_addr_type vpn, mem_fetch *mf);
@@ -407,14 +417,16 @@ class page_walk_tracker {
                               unsigned long long cycle,
                               const page_walk_config &config,
                               page_size_t page_size = PAGE_4KB,
-                              unsigned latpc_extra_latency = 0);
+                              unsigned latpc_extra_latency = 0,
+                              const latpc_regularity_info &latp_info =
+                                  latpc_regularity_info());
   bool is_parallel_walker_queue_full() const;
   unsigned get_num_active_walkers() const;
   unsigned get_walk_queue_depth() const;
   unsigned get_walk_queue_capacity() const;
 
-  // Process page walks - returns list of completed VPNs
-  std::list<new_addr_type> cycle(unsigned long long current_cycle);
+  // Process page walks - returns completed walk tokens and all VPNs they fill.
+  std::list<completed_page_walk> cycle(unsigned long long current_cycle);
 
   // Get waiting requests for a completed walk
   std::list<mem_fetch *> get_waiting_requests(new_addr_type vpn);
@@ -492,6 +504,7 @@ class page_walk_tracker {
     unsigned level_latency[4];   // Latency for each level
     unsigned page_fault_latency; // Extra latency after walk completion
     unsigned long long page_fault_complete_cycle; // 0 means no fault stage pending
+    std::vector<new_addr_type> latp_fill_vpns;
   };
 
   // Parallel page walk state - tracks concurrent walks
@@ -523,6 +536,7 @@ class page_walk_tracker {
     unsigned walker_id;               // Which walker is processing this
     mem_fetch *mf;                    // Associated memory fetch
     bool active;                      // Is this walker slot active?
+    std::vector<new_addr_type> latp_fill_vpns;
 
     // Per-level state
     unsigned long long level_start_cycle[4];
@@ -960,7 +974,14 @@ class tlb_tag_array {
   unsigned long long m_bloom_queries;
   unsigned long long m_bloom_hits;
   unsigned long long m_bloom_resets;
-
+  unsigned long long m_latpc_compressed_group_allocations;
+  unsigned long long m_latpc_compressed_group_merges;
+  unsigned long long m_latpc_completed_walks;
+  unsigned long long m_latpc_completed_expanded_walks;
+  unsigned long long m_latpc_total_fill_vpns;
+  unsigned long long m_latpc_demand_fills;
+  unsigned long long m_latpc_prefetch_fills;
+  std::map<new_addr_type, unsigned long long> m_last_evicted_cycle_by_vpn;
   bool m_enable_dead_entry_stats;
   unsigned long long m_dead_entry_miss_count;
   unsigned long long m_dead_entry_delta_sum;

@@ -29,7 +29,8 @@ class LatPCRegularityDetector {
   LatPCRegularityDetector() {}
 
   // Returns Regularity Detector output for one VPN request.
-  // Grouping is done on unique VPNs in thread-index order from this access mask.
+  // Grouping is done on unique VPNs in thread-index order across the active
+  // warp footprint for the instruction.
 #if GPGPUSIM_ENABLE_LATPC
   latpc_regularity_info classify(const warp_inst_t &inst,
                                  const active_mask_t &access_mask,

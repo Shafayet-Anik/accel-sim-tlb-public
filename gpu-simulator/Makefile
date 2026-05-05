@@ -42,7 +42,10 @@ else
 	CXXFLAGS = -Wall -O3 -g3 -fPIC -std=c++17
 endif
 
+GPGPUSIM_ENABLE_LATPC ?= 0
+
 CXXFLAGS+=-I./trace-driven -I./trace-parser -I$(GPGPUSIM_ROOT)/libcuda -I$(GPGPUSIM_ROOT)/src -I$(CUDA_INSTALL_PATH)/include -I$(BUILD_DIR)
+CXXFLAGS+=-DGPGPUSIM_ENABLE_LATPC=$(GPGPUSIM_ENABLE_LATPC)
 
 LIBS+=-L$(GPGPUSIM_ROOT)/lib/$(GPGPUSIM_CONFIG)/ -lcudart -lm -lz -lGL -pthread $(BUILD_DIR)/*.o 
 
@@ -55,7 +58,7 @@ makedirs:
 	if [ ! -d $(BUILD_DIR) ]; then mkdir -p $(BUILD_DIR); fi;
 
 gpgpu-sim: checkenv makedirs
-	$(MAKE) -C $(GPGPUSIM_ROOT)
+	$(MAKE) GPGPUSIM_ENABLE_LATPC=$(GPGPUSIM_ENABLE_LATPC) -C $(GPGPUSIM_ROOT)
 
 checkenv: makedirs
 	 @if [ ! -n "$(ACCELSIM_SETUP_ENVIRONMENT_WAS_RUN)" ]; then \
