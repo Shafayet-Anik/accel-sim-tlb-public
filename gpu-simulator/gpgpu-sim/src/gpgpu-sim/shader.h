@@ -1608,6 +1608,11 @@ class shader_core_config : public core_config {
     m_dead_entry_protection = false;
     m_dead_entry_kernel_reset = true;
     m_default_page_size_kb = 4;
+    m_ctf_enabled = false;       // S7: CTF disabled by default
+    m_ctf_n = 4;                 // S7: CTF fill N adjacent entries per walk
+    m_dead_entry_protect_cycles = 500000;
+    m_bloom_bits_count = 8192;
+    m_bloom_saturate_test = false;
   }
 
   void init() {
@@ -1761,6 +1766,11 @@ class shader_core_config : public core_config {
   bool m_dead_entry_protection;              // O3: protect dead-entry re-installs
   bool m_dead_entry_kernel_reset;            // S5: clear protection marks at kernel boundary
   unsigned m_default_page_size_kb;           // Cold-start routing when both TLBs present (4 or 2048)
+  bool m_ctf_enabled;                        // S7: CTF — install N spatially-adjacent entries on PTW completion
+  unsigned m_ctf_n;                          // S7: CTF fill width (number of adjacent entries, default 4)
+  unsigned m_dead_entry_protect_cycles;      // R12: O3 protection window length in cycles
+  unsigned m_bloom_bits_count;               // R13: Bloom filter size in bits (must be power of 2)
+  bool m_bloom_saturate_test;                // R_FP: force bloom_query to always return true
 
   bool gpgpu_dwf_reg_bankconflict;
 

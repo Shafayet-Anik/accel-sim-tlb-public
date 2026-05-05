@@ -456,6 +456,26 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          &m_dead_entry_kernel_reset,
                          "S5: clear O3 protection marks at every kernel boundary (1=enabled)",
                          "1");
+  option_parser_register(opp, "-gpgpu_ctf_enabled", OPT_BOOL,
+                         &m_ctf_enabled,
+                         "S7: CTF — install N spatially-adjacent TLB entries on each PTW completion",
+                         "0");
+  option_parser_register(opp, "-gpgpu_ctf_n", OPT_UINT32,
+                         &m_ctf_n,
+                         "S7: CTF fill width — number of adjacent (vpn+i, ppn+i) entries to install (default 4)",
+                         "4");
+  option_parser_register(opp, "-gpgpu_dead_entry_protect_cycles", OPT_UINT32,
+                         &m_dead_entry_protect_cycles,
+                         "R12: O3 protection window — cycles a re-installed dead-entry is shielded from eviction",
+                         "500000");
+  option_parser_register(opp, "-gpgpu_bloom_bits", OPT_UINT32,
+                         &m_bloom_bits_count,
+                         "R13: Bloom filter size in bits for dead-entry tracking (must be power of 2, default 8192)",
+                         "8192");
+  option_parser_register(opp, "-gpgpu_bloom_saturate_test", OPT_BOOL,
+                         &m_bloom_saturate_test,
+                         "R_FP: force bloom_query to always return true — measures FP upper-bound IPC impact",
+                         "0");
 
   option_parser_register(
       opp, "-gpgpu_latpc_config", OPT_CSTR, &m_latpc_config.m_config_string,
@@ -1050,6 +1070,10 @@ void exec_gpgpu_sim::createSIMTCluster() {
                                        m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
     m_L2_TLB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
+    m_L2_TLB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
+    m_L2_TLB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
+    m_L2_TLB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1067,6 +1091,10 @@ void exec_gpgpu_sim::createSIMTCluster() {
         m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
     m_L2_TLB_2MB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
+    m_L2_TLB_2MB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
+    m_L2_TLB_2MB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB_2MB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
+    m_L2_TLB_2MB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
@@ -1097,6 +1125,10 @@ void sst_gpgpu_sim::createSIMTCluster() {
                                        m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
     m_L2_TLB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
+    m_L2_TLB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
+    m_L2_TLB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
+    m_L2_TLB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
 
   // Create shared L2 TLB for 2MB huge pages if configured
@@ -1114,6 +1146,10 @@ void sst_gpgpu_sim::createSIMTCluster() {
         m_shader_config->m_page_fault_latency_2mb);
     m_L2_TLB_2MB->set_dead_entry_stats_enabled(m_shader_config->m_enable_dead_entry_stats);
     m_L2_TLB_2MB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
+    m_L2_TLB_2MB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
+    m_L2_TLB_2MB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB_2MB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
+    m_L2_TLB_2MB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
 
   m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];

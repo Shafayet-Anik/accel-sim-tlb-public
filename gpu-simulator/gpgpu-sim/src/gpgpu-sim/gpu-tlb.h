@@ -745,6 +745,20 @@ class tlb_tag_array {
   void set_dead_entry_protection_enabled(bool enabled) {
     m_enable_dead_entry_protection = enabled;
   }
+  void set_dead_entry_protect_cycles(unsigned cycles) {
+    m_dead_entry_protect_cycles = cycles;
+  }
+  void set_bloom_bits_count(unsigned n) {
+    m_bloom_bits_count = n;
+    m_bloom_bits.assign(n / 64, 0);
+  }
+  void set_bloom_saturate_test(bool enabled) {
+    m_bloom_saturate_test = enabled;
+  }
+  void set_ctf_config(bool enabled, unsigned n) {
+    m_ctf_enabled = enabled;
+    m_ctf_n = n;
+  }
   void reset_protection_marks();
 
   // Main access interface
@@ -935,10 +949,12 @@ class tlb_tag_array {
   // 8192 bits (1 KB) + 3 hash functions → ~3% FP rate at 1024 inserts.
   // Periodic reset every k_bloom_reset_interval cycles clears cold accumulation.
   // No deletion: avoids false negatives from concurrent walk completion races.
-  static const unsigned k_bloom_bits          = 8192;  // must be power of 2
-  static const unsigned k_bloom_k             = 3;
-  static const unsigned k_bloom_reset_interval = 500000;
-  std::vector<uint64_t> m_bloom_bits;       // heap-allocated, size k_bloom_bits/64
+  unsigned m_bloom_bits_count;              // R13: configurable via -gpgpu_bloom_bits (must be power of 2)
+  static const unsigned k_bloom_k              = 3;
+  static const unsigned k_bloom_reset_interval = 500000; // legacy cycle-based (unused by S6)
+  static const unsigned k_bloom_reset_inserts  = 1024;   // S6: reset after N inserts to bound FP rate
+  std::vector<uint64_t> m_bloom_bits;       // heap-allocated, size m_bloom_bits_count/64
+  bool m_bloom_saturate_test;               // R_FP: always return true from bloom_query for FP upper-bound
   unsigned long long m_bloom_last_reset;
   unsigned long long m_bloom_inserts;
   unsigned long long m_bloom_queries;
@@ -953,9 +969,10 @@ class tlb_tag_array {
   // O3: dead-entry eviction protection
   bool m_enable_dead_entry_protection;
   unsigned long long m_dead_entry_protection_skip_count;
-  static const unsigned k_dead_entry_protect_cycles = 500000;
+  unsigned m_dead_entry_protect_cycles;     // R12: configurable via -gpgpu_dead_entry_protect_cycles
 
   // Temporal miss arrival sampling (L2 only)
+  static const unsigned k_max_samples = 65536;  // cap all time-series vectors to bound memory
   unsigned long long m_last_sample_cycle;
   unsigned long long m_miss_count_since_last_sample;
   std::vector<unsigned long long> m_miss_arrival_samples;
@@ -965,6 +982,11 @@ class tlb_tag_array {
   unsigned long long m_last_mshr_sample_cycle;
   std::vector<unsigned> m_mshr_dead_samples;
   std::vector<unsigned> m_mshr_live_samples;
+
+  // S7: CTF (Contiguous TLB Fill) — install spatially-adjacent entries on PTW completion
+  bool m_ctf_enabled;
+  unsigned m_ctf_n;              // number of adjacent entries to prefill (default 4)
+  unsigned long long m_ctf_fills; // stat: number of CTF neighbor entries installed
 
   // Current cycle
   unsigned long long m_current_cycle;

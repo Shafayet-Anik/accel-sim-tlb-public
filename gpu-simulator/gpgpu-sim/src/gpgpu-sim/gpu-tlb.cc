@@ -67,7 +67,7 @@ const char *tlb_request_status_str(enum tlb_request_status status) {
   return tlb_request_status_str[status];
 }
 
-static const unsigned k_mshr_sample_interval = 1000;
+static const unsigned k_mshr_sample_interval = 100;  // S: reduced from 1000 for burstness resolution
 
 // Classification view for trace analysis:
 // - TLB_MISS_PENDING is still a miss classification, while pending is state.
@@ -1347,7 +1347,10 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_dead_entry_delta_histogram.assign(8, 0);
   m_enable_dead_entry_protection = false;
   m_dead_entry_protection_skip_count = 0;
-  m_bloom_bits.assign(k_bloom_bits / 64, 0);
+  m_dead_entry_protect_cycles = 500000;
+  m_bloom_bits_count = 8192;
+  m_bloom_saturate_test = false;
+  m_bloom_bits.assign(m_bloom_bits_count / 64, 0);
   m_bloom_last_reset = 0;
   m_bloom_inserts    = 0;
   m_bloom_queries    = 0;
@@ -1360,6 +1363,9 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_last_mshr_sample_cycle = 0;
   m_mshr_dead_samples.clear();
   m_mshr_live_samples.clear();
+  m_ctf_enabled = false;
+  m_ctf_n = 4;
+  m_ctf_fills = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
@@ -2366,9 +2372,11 @@ void tlb_tag_array::fill_from_l2(new_addr_type vpn, new_addr_type ppn,
 void tlb_tag_array::cycle(unsigned long long current_cycle) {
   m_current_cycle = current_cycle;
 
-  // Periodic counting Bloom filter reset (L2 only) to clear cold accumulation.
-  if (!m_is_l1_tlb &&
-      current_cycle - m_bloom_last_reset >= k_bloom_reset_interval) {
+  // S6: insert-count-based Bloom filter reset (L2 only).
+  // Resets after k_bloom_reset_inserts evictions instead of a fixed cycle count.
+  // Bounds FP rate regardless of workload eviction rate — prevents saturation
+  // in high-eviction workloads (e.g. fdtd2d: 23,100 inserts per 500K cycles).
+  if (!m_is_l1_tlb && m_bloom_inserts >= k_bloom_reset_inserts) {
     bloom_reset(current_cycle);
   }
 
@@ -2487,6 +2495,23 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
       m_mshrs->mark_ready(vpn);
       if (!m_is_l1_tlb) {
         m_dead_entry_vpn_set.erase(vpn);
+      }
+    }
+
+    // S7: CTF (Contiguous TLB Fill) — install spatially-adjacent entries.
+    // On PTW completion for VPN v → PPN p, also install v+1→p+1, ..., v+N-1→p+N-1.
+    // Exploits cudaMalloc physical contiguity: GPU arrays are contiguous in PA space.
+    // Reactive (fires on demand miss), zero prediction cost, no misprediction recovery.
+    // Only applies to L2 TLB (which owns the PTW); L1 is filled via fill_from_l2.
+    if (m_ctf_enabled && !m_is_l1_tlb) {
+      for (unsigned i = 1; i < m_ctf_n; i++) {
+        new_addr_type neighbor_vpn = vpn + i;
+        new_addr_type neighbor_ppn = ppn + i;
+        // Skip if neighbor already present — avoid redundant eviction of live entries
+        if (find_entry(neighbor_vpn) >= 0) continue;
+        // Install neighbor as a non-dead-entry fill (plain LRU, no O3 protection)
+        allocate_entry(neighbor_vpn, neighbor_ppn, current_cycle, false);
+        m_ctf_fills++;
       }
     }
 
@@ -2646,12 +2671,18 @@ void tlb_tag_array::print(FILE *fp) const {
     if (!m_is_l1_tlb && m_enable_dead_entry_protection) {
       fprintf(fp, "\n--- Dead-Entry Eviction Protection (O3) ---\n");
       fprintf(fp, "DeadEntryProtectionEnabled: %d\n", (int)m_enable_dead_entry_protection);
-      fprintf(fp, "DeadEntryProtectionCycles: %u\n", k_dead_entry_protect_cycles);
+      fprintf(fp, "DeadEntryProtectionCycles: %u\n", m_dead_entry_protect_cycles);
       fprintf(fp, "DeadEntryProtectionSkips: %llu\n", m_dead_entry_protection_skip_count);
       fprintf(fp, "BloomBits: %u  BloomK: %u  HardwareCost: %uB\n",
-              k_bloom_bits, k_bloom_k, k_bloom_bits / 8);
+              m_bloom_bits_count, k_bloom_k, m_bloom_bits_count / 8);
       fprintf(fp, "BloomInserts: %llu  BloomQueries: %llu  BloomHits: %llu  BloomResets: %llu\n",
               m_bloom_inserts, m_bloom_queries, m_bloom_hits, m_bloom_resets);
+    }
+
+    if (!m_is_l1_tlb && m_ctf_enabled) {
+      fprintf(fp, "\n--- Contiguous TLB Fill (CTF / S7) ---\n");
+      fprintf(fp, "CTFEnabled: 1  CTFN: %u\n", m_ctf_n);
+      fprintf(fp, "CTFFills: %llu\n", m_ctf_fills);
     }
 
     if (m_stats && use_forwarded_l2_counters) {
@@ -3025,7 +3056,7 @@ void tlb_tag_array::deadlock_debug_dump(FILE *fp,
           m_port_stalls, m_mshr_fail_stalls);
   fprintf(fp, "InflightTranslations=%u EvictedVPNTrackingEntries=%lu\n",
           has_inflight_translation() ? 1 : 0,
-          (unsigned long)k_bloom_bits);
+          (unsigned long)m_bloom_bits_count);
 
   if (m_page_walk_config.is_enabled()) {
     fprintf(fp,
@@ -3118,7 +3149,8 @@ void tlb_tag_array::tick_sample(unsigned long long cycle) {
     return;
   }
   if (cycle - m_last_sample_cycle >= interval) {
-    m_miss_arrival_samples.push_back(m_miss_count_since_last_sample);
+    if (m_miss_arrival_samples.size() < k_max_samples)
+      m_miss_arrival_samples.push_back(m_miss_count_since_last_sample);
     m_miss_count_since_last_sample = 0;
     m_last_sample_cycle = cycle;
   }
@@ -3138,8 +3170,10 @@ void tlb_tag_array::tick_mshr_sample(unsigned long long cycle) {
   for (const auto &vpn : m_mshrs->get_active_vpns()) {
     if (m_dead_entry_vpn_set.count(vpn)) dead++;
   }
-  m_mshr_dead_samples.push_back(dead);
-  m_mshr_live_samples.push_back(total - dead);
+  if (m_mshr_dead_samples.size() < k_max_samples) {
+    m_mshr_dead_samples.push_back(dead);
+    m_mshr_live_samples.push_back(total - dead);
+  }
 }
 
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
@@ -3175,9 +3209,9 @@ static inline unsigned bh3(new_addr_type v, unsigned n) {
 }
 
 void tlb_tag_array::bloom_insert(new_addr_type vpn) {
-  unsigned b1 = bh1(vpn, k_bloom_bits);
-  unsigned b2 = bh2(vpn, k_bloom_bits);
-  unsigned b3 = bh3(vpn, k_bloom_bits);
+  unsigned b1 = bh1(vpn, m_bloom_bits_count);
+  unsigned b2 = bh2(vpn, m_bloom_bits_count);
+  unsigned b3 = bh3(vpn, m_bloom_bits_count);
   m_bloom_bits[b1 / 64] |= (1ULL << (b1 % 64));
   m_bloom_bits[b2 / 64] |= (1ULL << (b2 % 64));
   m_bloom_bits[b3 / 64] |= (1ULL << (b3 % 64));
@@ -3186,9 +3220,13 @@ void tlb_tag_array::bloom_insert(new_addr_type vpn) {
 
 bool tlb_tag_array::bloom_query(new_addr_type vpn) {
   m_bloom_queries++;
-  unsigned b1 = bh1(vpn, k_bloom_bits);
-  unsigned b2 = bh2(vpn, k_bloom_bits);
-  unsigned b3 = bh3(vpn, k_bloom_bits);
+  if (m_bloom_saturate_test) {
+    m_bloom_hits++;
+    return true;
+  }
+  unsigned b1 = bh1(vpn, m_bloom_bits_count);
+  unsigned b2 = bh2(vpn, m_bloom_bits_count);
+  unsigned b3 = bh3(vpn, m_bloom_bits_count);
   bool hit = (m_bloom_bits[b1 / 64] >> (b1 % 64) & 1) &&
              (m_bloom_bits[b2 / 64] >> (b2 % 64) & 1) &&
              (m_bloom_bits[b3 / 64] >> (b3 % 64) & 1);
@@ -3207,7 +3245,11 @@ void tlb_tag_array::reset_protection_marks() {
 void tlb_tag_array::bloom_reset(unsigned long long cycle) {
   std::fill(m_bloom_bits.begin(), m_bloom_bits.end(), 0);
   m_bloom_last_reset = cycle;
+  m_bloom_inserts = 0;  // S6: reset insert counter so next window starts fresh
   m_bloom_resets++;
+  // Clear in-flight VPN tracking set so it stays bounded to the current window.
+  // Without this, m_dead_entry_vpn_set grows without bound on high-eviction workloads.
+  m_dead_entry_vpn_set.clear();
 }
 
 // ============================================================================
@@ -3299,7 +3341,7 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
 
   // O3: protect only dead-entry miss completions from immediate re-eviction
   if (m_enable_dead_entry_protection && is_dead_entry_completion) {
-    m_entries[entry_idx].m_protect_until_cycle = cycle + k_dead_entry_protect_cycles;
+    m_entries[entry_idx].m_protect_until_cycle = cycle + m_dead_entry_protect_cycles;
   } else {
     m_entries[entry_idx].m_protect_until_cycle = 0;
   }
