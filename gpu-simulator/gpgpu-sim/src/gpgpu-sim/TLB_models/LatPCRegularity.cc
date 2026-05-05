@@ -34,7 +34,12 @@ latpc_regularity_info LatPCRegularityDetector::classify(
 
   for (unsigned thread = 0; thread < MAX_WARP_SIZE; ++thread) {
     if (!inst.active(thread)) continue;
-    if (!access_mask.test(thread)) continue;
+
+    // LatPC's Regularity Detector operates on the warp instruction's unique
+    // VPN sequence in thread-index order. Using the coalesced mem_fetch lane
+    // mask here loses that warp-level view and prevents LATC/LATP from
+    // triggering on split transactions. Keep the full active warp footprint.
+    (void)access_mask;
 
     new_addr_type addr = inst.get_addr(thread);
     if (addr == 0) continue;
