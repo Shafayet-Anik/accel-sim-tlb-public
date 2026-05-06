@@ -3152,7 +3152,6 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\n");
   }
 
-  if (m_is_l1_tlb) {
   fprintf(fp, "\n--- LATPC Statistics ---\n");
   fprintf(fp, "LATPC Mode:                  %s\n", m_latpc_config.mode_name());
   fprintf(fp, "LATPC Latency Model Enabled: %u\n",
