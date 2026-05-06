@@ -3152,47 +3152,59 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\n");
   }
 
-  fprintf(fp, "\n--- LATPC Statistics ---\n");
-  fprintf(fp, "LATPC Mode:                  %s\n", m_latpc_config.mode_name());
-  fprintf(fp, "LATPC Latency Model Enabled: %u\n",
-          m_latpc_model.enabled() ? 1u : 0u);
-  fprintf(fp, "LATPC Regularity Enabled:    %u\n",
-          m_latpc_config.regularity_mshr_enabled() ? 1u : 0u);
-  fprintf(fp, "LATPC Compressed Groups:     %llu\n",
-          m_latpc_compressed_group_allocations);
-  fprintf(fp, "LATPC Group Merges:          %llu\n",
-          m_latpc_compressed_group_merges);
-  fprintf(fp, "LATPC Completed Walks:       %llu\n", m_latpc_completed_walks);
-  fprintf(fp, "LATPC Expanded Walks:        %llu\n",
-          m_latpc_completed_expanded_walks);
-  fprintf(fp, "LATPC Demand Fills:          %llu\n", m_latpc_demand_fills);
-  fprintf(fp, "LATPC Prefetch Fills:        %llu\n", m_latpc_prefetch_fills);
-  fprintf(fp, "LATPC Total Filled VPNs:     %llu\n", m_latpc_total_fill_vpns);
+  const bool show_latpc_stats =
+      m_latpc_model.enabled() ||
+      m_latpc_config.regularity_mshr_enabled() ||
+      m_latpc_compressed_group_allocations > 0 ||
+      m_latpc_compressed_group_merges > 0 ||
+      m_latpc_completed_walks > 0 ||
+      m_latpc_completed_expanded_walks > 0 ||
+      m_latpc_total_fill_vpns > 0 ||
+      m_latpc_demand_fills > 0 ||
+      m_latpc_prefetch_fills > 0;
+  if (show_latpc_stats) {
+    fprintf(fp, "\n--- LATPC Statistics ---\n");
+    fprintf(fp, "LATPC Mode:                  %s\n", m_latpc_config.mode_name());
+    fprintf(fp, "LATPC Latency Model Enabled: %u\n",
+            m_latpc_model.enabled() ? 1u : 0u);
+    fprintf(fp, "LATPC Regularity Enabled:    %u\n",
+            m_latpc_config.regularity_mshr_enabled() ? 1u : 0u);
+    fprintf(fp, "LATPC Compressed Groups:     %llu\n",
+            m_latpc_compressed_group_allocations);
+    fprintf(fp, "LATPC Group Merges:          %llu\n",
+            m_latpc_compressed_group_merges);
+    fprintf(fp, "LATPC Completed Walks:       %llu\n", m_latpc_completed_walks);
+    fprintf(fp, "LATPC Expanded Walks:        %llu\n",
+            m_latpc_completed_expanded_walks);
+    fprintf(fp, "LATPC Demand Fills:          %llu\n", m_latpc_demand_fills);
+    fprintf(fp, "LATPC Prefetch Fills:        %llu\n", m_latpc_prefetch_fills);
+    fprintf(fp, "LATPC Total Filled VPNs:     %llu\n", m_latpc_total_fill_vpns);
 
-  if (m_latpc_completed_walks > 0) {
-    const double avg_fill_vpns =
-        (double)m_latpc_total_fill_vpns / (double)m_latpc_completed_walks;
-    const double expansion_ratio =
-        (double)m_latpc_total_fill_vpns / (double)m_latpc_completed_walks;
-    fprintf(fp, "LATPC Avg Fill VPNs/Walk:    %.4f\n", avg_fill_vpns);
-    fprintf(fp, "LATPC Expansion Ratio:       %.4f\n", expansion_ratio);
-  }
+    if (m_latpc_completed_walks > 0) {
+      const double avg_fill_vpns =
+          (double)m_latpc_total_fill_vpns / (double)m_latpc_completed_walks;
+      const double expansion_ratio =
+          (double)m_latpc_total_fill_vpns / (double)m_latpc_completed_walks;
+      fprintf(fp, "LATPC Avg Fill VPNs/Walk:    %.4f\n", avg_fill_vpns);
+      fprintf(fp, "LATPC Expansion Ratio:       %.4f\n", expansion_ratio);
+    }
 
-  if (m_latpc_completed_expanded_walks > 0) {
-    const double avg_prefetch_fills =
-        (double)m_latpc_prefetch_fills /
-        (double)m_latpc_completed_expanded_walks;
-    fprintf(fp, "LATPC Avg Prefetch Fills/Expanded Walk: %.4f\n",
-            avg_prefetch_fills);
-  }
+    if (m_latpc_completed_expanded_walks > 0) {
+      const double avg_prefetch_fills =
+          (double)m_latpc_prefetch_fills /
+          (double)m_latpc_completed_expanded_walks;
+      fprintf(fp, "LATPC Avg Prefetch Fills/Expanded Walk: %.4f\n",
+              avg_prefetch_fills);
+    }
 
-  if (m_latpc_compressed_group_allocations > 0) {
-    const double avg_group_merge =
-        1.0 +
-        ((double)m_latpc_compressed_group_merges /
-         (double)m_latpc_compressed_group_allocations);
-    fprintf(fp, "LATPC Avg Requests/Compressed Group: %.4f\n",
-            avg_group_merge);
+    if (m_latpc_compressed_group_allocations > 0) {
+      const double avg_group_merge =
+          1.0 +
+          ((double)m_latpc_compressed_group_merges /
+           (double)m_latpc_compressed_group_allocations);
+      fprintf(fp, "LATPC Avg Requests/Compressed Group: %.4f\n",
+              avg_group_merge);
+    }
   }
 
   if (m_name.find("L1D_TLB_") == 0) {
