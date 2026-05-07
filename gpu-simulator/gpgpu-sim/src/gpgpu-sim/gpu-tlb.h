@@ -979,6 +979,12 @@ class tlb_tag_array {
   std::vector<unsigned long long> m_miss_arrival_samples;
   std::vector<unsigned long long> m_dead_entry_arrival_samples;
 
+  // Exact eviction history for DE ratio stats (L2 only).
+  // Independent of the O3 Bloom filter — never reset, so every eviction is
+  // remembered until the VPN is re-installed.  Bounded in size by the TLB
+  // working set (≤ TLB entries × working-set churn).
+  std::unordered_set<new_addr_type> m_evicted_vpn_set_stats;
+
   // MSHR occupancy sampling (L2 only)
   std::unordered_set<new_addr_type> m_dead_entry_vpn_set;
   unsigned long long m_last_mshr_sample_cycle;

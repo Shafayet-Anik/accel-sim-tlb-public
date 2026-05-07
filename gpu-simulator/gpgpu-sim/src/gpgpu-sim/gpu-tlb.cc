@@ -2511,8 +2511,10 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
         new_addr_type neighbor_ppn = ppn + i;
         // Skip if neighbor already present — avoid redundant eviction of live entries
         if (find_entry(neighbor_vpn) >= 0) continue;
-        // Install neighbor as a non-dead-entry fill (plain LRU, no O3 protection)
-        allocate_entry(neighbor_vpn, neighbor_ppn, current_cycle, false);
+        // Install with LRU timestamp = 0 (lowest priority) so CTF fills are evicted
+        // before demand entries when TLB is under pressure.  Without this, CTF
+        // evicts live demand entries → eviction cascade → 2× MPKI regression.
+        allocate_entry(neighbor_vpn, neighbor_ppn, 0, false);
         m_ctf_fills++;
       }
     }
@@ -3189,8 +3191,13 @@ void tlb_tag_array::tick_mshr_sample(unsigned long long cycle) {
 
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
                                            unsigned long long cycle) {
-  if (!bloom_query(missed_vpn))
-    return;
+  // L2: use exact eviction-history set — no false negatives/positives.
+  // L1: fall back to Bloom (32-entry TLB, rare evictions, Bloom never saturates).
+  if (m_is_l1_tlb) {
+    if (!bloom_query(missed_vpn)) return;
+  } else {
+    if (m_evicted_vpn_set_stats.count(missed_vpn) == 0) return;
+  }
 
   // Bloom filter has no eviction timestamp; skip delta computation.
   const unsigned long long delta = 0;
@@ -3343,11 +3350,15 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
       m_dead_entry_protection_skip_count++;
     }
     bloom_insert(m_entries[entry_idx].m_vpn);
+    // Exact eviction history for stats (L2 only): remember this VPN was evicted.
+    if (!m_is_l1_tlb) m_evicted_vpn_set_stats.insert(m_entries[entry_idx].m_vpn);
   }
 
   // Allocate entry
   m_entries[entry_idx].m_valid = true;
   m_entries[entry_idx].m_vpn = vpn;
+  // VPN is now resident in TLB — remove from eviction-history stats set.
+  if (!m_is_l1_tlb) m_evicted_vpn_set_stats.erase(vpn);
   m_entries[entry_idx].m_ppn = ppn;
   m_entries[entry_idx].m_last_access_time = cycle;
 
