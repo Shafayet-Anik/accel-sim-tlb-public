@@ -31,6 +31,7 @@
 
 DEBUG?=0
 TRACE?=1
+GPGPUSIM_ENABLE_LATPC ?= 0
 
 include ../version_detection.mk
 
@@ -52,6 +53,7 @@ else
 endif
 
 CXXFLAGS += -I$(CUDA_INSTALL_PATH)/include
+CXXFLAGS += -DGPGPUSIM_ENABLE_LATPC=$(GPGPUSIM_ENABLE_LATPC)
 
 OPTFLAGS += -g3 -fPIC
 
@@ -66,7 +68,7 @@ $(OUTPUT_DIR)/libgpgpusim.a:	$(OBJS) gpu_uarch_simlib
 	ar rcs  $(OUTPUT_DIR)/libgpgpusim.a $(OBJS) $(OUTPUT_DIR)/gpgpu-sim/*.o
 
 gpu_uarch_simlib:
-	make   -C ./gpgpu-sim
+	make GPGPUSIM_ENABLE_LATPC=$(GPGPUSIM_ENABLE_LATPC) -C ./gpgpu-sim
 	
 $(OUTPUT_DIR)/Makefile.makedepend: depend
 
@@ -83,4 +85,3 @@ $(OUTPUT_DIR)/%.$(OEXT): %.cc
 option_parser.$(OEXT): option_parser.h
 
 include $(OUTPUT_DIR)/Makefile.makedepend
-
