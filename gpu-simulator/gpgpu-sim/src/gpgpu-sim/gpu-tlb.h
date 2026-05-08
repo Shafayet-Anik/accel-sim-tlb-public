@@ -77,6 +77,7 @@ struct tlb_entry {
     m_ppn = 0;
     m_last_access_time = 0;
     m_protect_until_cycle = 0;
+    m_is_ctf_fill = false;
   }
 
   bool m_valid;
@@ -84,6 +85,11 @@ struct tlb_entry {
   new_addr_type m_ppn;           // Physical Page Number
   unsigned long long m_last_access_time;   // For LRU replacement
   unsigned long long m_protect_until_cycle; // Dead-entry eviction protection
+  // True while this entry was installed by CTF (contiguous prefetch), not a
+  // demand access.  Cleared to false on the first demand hit.  CTF fills skip
+  // sets where no invalid or CTF-marked victim exists, so demand entries are
+  // never evicted by CTF.
+  bool m_is_ctf_fill;
 };
 
 // TLB configuration class
@@ -866,8 +872,11 @@ class tlb_tag_array {
 
   // Allocate a new entry; is_dead_entry_completion marks that this install
   // is completing a dead-entry miss walk (eligible for O3 protection).
+  // is_ctf_fill marks a CTF contiguous-prefetch install; these entries are
+  // preferentially evicted so demand entries are never displaced.
   void allocate_entry(new_addr_type vpn, new_addr_type ppn,
-                      unsigned long long cycle, bool is_dead_entry_completion);
+                      unsigned long long cycle, bool is_dead_entry_completion,
+                      bool is_ctf_fill = false);
 
   // Update statistics
   void update_stats(bool hit, bool miss, bool stall, bool count_access = true);

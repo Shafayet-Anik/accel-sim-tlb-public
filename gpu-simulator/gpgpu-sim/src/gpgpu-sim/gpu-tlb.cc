@@ -1846,6 +1846,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (entry_idx >= 0) {
     // TLB HIT
     m_entries[entry_idx].m_last_access_time = cycle;
+    // A real demand access has touched this entry — no longer a speculative CTF fill.
+    m_entries[entry_idx].m_is_ctf_fill = false;
     if (count_local_counter_event) {
       m_hit_count++;
     }
@@ -2616,14 +2618,34 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
       // Exploits cudaMalloc physical contiguity: GPU arrays are contiguous in PA space.
       // Reactive (fires on demand miss), zero prediction cost, no misprediction recovery.
       // Only applies to L2 TLB (which owns the PTW); L1 is filled via fill_from_l2.
+      //
+      // Eviction-safe CTF: before installing a CTF neighbor, verify that the target
+      // set has either (a) an invalid (free) slot or (b) an existing CTF-marked entry
+      // that can serve as the victim.  If neither exists, the set is fully occupied by
+      // demand entries and we skip the fill to avoid demand-entry eviction.
+      // CTF entries are installed with timestamp=0 so they are always LRU relative to
+      // demand entries and are the first to be reclaimed by future demand or CTF fills.
       if (fill_idx == 0 && m_ctf_enabled && !m_is_l1_tlb) {
         for (unsigned i = 1; i < m_ctf_n; i++) {
           new_addr_type neighbor_vpn = fill_vpn + i;
           new_addr_type neighbor_ppn = ppn + i;
-          // Skip if neighbor already present -- avoid redundant eviction of live entries
+          // Skip if neighbor already present — avoid redundant eviction of live entries
           if (find_entry(neighbor_vpn) >= 0) continue;
-          // Install neighbor as a non-dead-entry fill (plain LRU, no O3 protection)
-          allocate_entry(neighbor_vpn, neighbor_ppn, current_cycle, false);
+          // Pre-check: only install if there is a free slot or a CTF-marked victim in
+          // the set that maps to neighbor_vpn.  This prevents CTF from evicting demand
+          // entries in capacity-bound workloads (e.g. atax/mvt).
+          unsigned nb_set = get_set_index(neighbor_vpn);
+          bool ctf_victim_available = false;
+          for (unsigned w = 0; w < m_config.get_num_ways(); w++) {
+            unsigned idx = get_entry_index(nb_set, w);
+            if (!m_entries[idx].m_valid || m_entries[idx].m_is_ctf_fill) {
+              ctf_victim_available = true;
+              break;
+            }
+          }
+          if (!ctf_victim_available) continue;  // All slots are demand entries — skip
+          // Install with timestamp=0 so CTF entries are LRU relative to demand entries.
+          allocate_entry(neighbor_vpn, neighbor_ppn, 0, false, true);
           m_ctf_fills++;
         }
       }
@@ -3513,7 +3535,8 @@ unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn,
 
 void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
                                    unsigned long long cycle,
-                                   bool is_dead_entry_completion) {
+                                   bool is_dead_entry_completion,
+                                   bool is_ctf_fill) {
   // Find victim entry (skips protected entries when O3 is enabled)
   unsigned entry_idx = find_lru_entry(vpn, cycle);
 
@@ -3543,6 +3566,10 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
   } else {
     m_entries[entry_idx].m_protect_until_cycle = 0;
   }
+
+  // Mark whether this entry is a CTF speculative fill (not a demand install).
+  // Demand accesses that later hit this entry will clear this flag.
+  m_entries[entry_idx].m_is_ctf_fill = is_ctf_fill;
 }
 
 void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,
