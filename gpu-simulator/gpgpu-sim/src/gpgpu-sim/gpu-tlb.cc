@@ -1434,7 +1434,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mshr_dead_samples.clear();
   m_mshr_live_samples.clear();
   m_ctf_enabled = false;
-  m_ctf_n = 4;
+  m_ctf_n = 2;
   m_ctf_fills = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;

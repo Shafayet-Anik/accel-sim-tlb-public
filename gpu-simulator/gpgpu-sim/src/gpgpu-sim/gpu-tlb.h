@@ -1023,7 +1023,7 @@ class tlb_tag_array {
 
   // S7: CTF (Contiguous TLB Fill) — install spatially-adjacent entries on PTW completion
   bool m_ctf_enabled;
-  unsigned m_ctf_n;              // number of adjacent entries to prefill (default 4)
+  unsigned m_ctf_n;              // number of adjacent entries to prefill (default 2)
   unsigned long long m_ctf_fills; // stat: number of CTF neighbor entries installed
 
   // Current cycle

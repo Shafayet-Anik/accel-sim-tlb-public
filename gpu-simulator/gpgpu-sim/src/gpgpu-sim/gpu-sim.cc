@@ -462,8 +462,8 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "0");
   option_parser_register(opp, "-gpgpu_ctf_n", OPT_UINT32,
                          &m_ctf_n,
-                         "S7: CTF fill width — number of adjacent (vpn+i, ppn+i) entries to install (default 4)",
-                         "4");
+                         "S7: CTF fill width — number of adjacent (vpn+i, ppn+i) entries to install (default 2)",
+                         "2");
   option_parser_register(opp, "-gpgpu_dead_entry_protect_cycles", OPT_UINT32,
                          &m_dead_entry_protect_cycles,
                          "R12: O3 protection window — cycles a re-installed dead-entry is shielded from eviction",
