@@ -359,6 +359,107 @@ Accel-Sim includes a complete production-grade multi-level TLB implementation wi
 | **Ampere (A100)** | `256:4:1:60:32:4:256:4` | `2048:4:4:60:256:8:16:32` | `4:15:15:15:15:1:64:32:256:32:32:32:32` | Enhanced capacity |
 | **Pascal (GTX)** | `64:4:2:120:8:4:64:2` | `256:4:8:120:32:4:16:8` | `4:30:30:30:30:1:16:4:32:8:8:8:8` | Budget GPU |
 
+#### LatPC Build and Run
+
+LatPC support is controlled by both a compile-time flag and a runtime config switch.
+
+**1. Build a LatPC-enabled binary**
+
+```bash
+cd /accel-sim
+source ./gpu-simulator/setup_environment.sh
+
+make clean -C ./gpu-simulator/gpgpu-sim
+make clean -C ./gpu-simulator
+
+make -j8 -C ./gpu-simulator/gpgpu-sim GPGPUSIM_ENABLE_LATPC=1
+make -j8 -C ./gpu-simulator GPGPUSIM_ENABLE_LATPC=1
+```
+
+The build must include `-DGPGPUSIM_ENABLE_LATPC=1`. The default build keeps LatPC disabled.
+
+**2. Enable LatPC at runtime**
+
+In `gpgpusim.config`, set:
+
+```bash
+-gpgpu_latpc_config latpc
+```
+
+Supported modes:
+- `base`: baseline simulator behavior
+- `latency`: legacy latency-only LatPC model
+- `latpc`: regularity detector + compressed MSHR path + LATP/PTW multi-fill path
+
+**3. Run a benchmark in LatPC mode**
+
+```bash
+/accel-sim/gpu-simulator/bin/release/accel-sim.out \
+  -trace /path/to/traces/kernelslist.g \
+  -config /accel-sim/gpu-simulator/gpgpu-sim/configs/tested-cfgs/<GPU_CONFIG>/gpgpusim.config \
+  -config /accel-sim/gpu-simulator/configs/tested-cfgs/<GPU_CONFIG>/trace.config \
+  > /accel-sim/log_files/<benchmark>_latpc.log 2>&1
+```
+
+**4. Optional: enable LATP CSV tracing**
+
+Set the CSV trace stem before launching the simulator:
+
+```bash
+export ACCELSIM_LATP_TRACE_FILE=latp_debug
+```
+
+With that variable set, the simulator emits per-TLB LATP CSV files under:
+
+```bash
+/accel-sim/log_files/latPC_debug/
+```
+
+Current file naming format:
+
+```bash
+<benchmark>_<stem>.latp.<TLB>.csv
+```
+
+Example:
+
+```bash
+/accel-sim/log_files/latPC_debug/kmeans-rodinia-3.1_latp_debug.latp.L2_TLB_4KB_SHARED.csv
+```
+
+The CSV columns are:
+
+```bash
+cycle,core,tlb,phase,walk_vpn,base_vpn,stride,index,valid_mask,fill_count,pte_slots,fill_vpns
+```
+
+Important note:
+- The current CSV trace records `LATP/PTW issue` and `complete` events.
+- Those events are owned by the shared `L2` TLB page-walk path.
+- Therefore `L2_TLB_4KB_SHARED.csv` will usually contain the useful rows, while `L1D_TLB_4KB_*.csv` files may remain header-only. That does not mean L1 MSHR compression is disabled.
+
+**5. Verify that LatPC is active**
+
+In the simulator log, check for:
+
+```bash
+LATPC Mode: regularity
+LATPC Regularity Enabled: 1
+```
+
+And inspect the `--- LATPC Statistics ---` block for non-zero values such as:
+
+- `LATPC Compressed Groups`
+- `LATPC Group Merges`
+- `LATPC Expanded Walks`
+- `LATPC Prefetch Fills`
+
+For a quick check:
+
+```bash
+rg -n "LATPC Mode:|LATPC Compressed Groups:|LATPC Prefetch Fills:|gpu_tot_ipc =" /accel-sim/log_files/<benchmark>_latpc.log
+```
+
 #### Testing Strategies and Verification
 
 This section describes the comprehensive testing approach used to validate all 6 TLB advanced features. Anyone can reproduce these tests to verify the implementation.

@@ -28,6 +28,9 @@
 #include <assert.h>
 #include <algorithm>
 #include <cstdlib>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <string.h>
 #include "shader.h"
 
@@ -100,14 +103,40 @@ std::vector<new_addr_type> build_latp_fill_vpns(
 }
 
 completed_page_walk make_completed_page_walk(
-    new_addr_type walk_vpn, const std::vector<new_addr_type> &fill_vpns) {
+    new_addr_type walk_vpn, const std::vector<new_addr_type> &fill_vpns,
+    const latpc_regularity_info &latp_info) {
   completed_page_walk completed;
   completed.walk_vpn = walk_vpn;
   completed.fill_vpns = fill_vpns;
+  completed.latp_info = latp_info;
   if (completed.fill_vpns.empty()) {
     completed.fill_vpns.push_back(walk_vpn);
   }
   return completed;
+}
+
+std::string join_vpns_hex(const std::vector<new_addr_type> &vpns) {
+  std::ostringstream oss;
+  for (size_t i = 0; i < vpns.size(); ++i) {
+    if (i) oss << "|";
+    oss << "0x" << std::hex << (unsigned long long)vpns[i] << std::dec;
+  }
+  return oss.str();
+}
+
+std::string join_pt_slots(const std::vector<new_addr_type> &vpns) {
+  std::ostringstream oss;
+  for (size_t i = 0; i < vpns.size(); ++i) {
+    if (i) oss << "|";
+    oss << (unsigned)(vpns[i] & 0x1ffull);
+  }
+  return oss.str();
+}
+
+std::string path_basename(const std::string &path) {
+  size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos) return path;
+  return path.substr(slash + 1);
 }
 }  // namespace
 
@@ -684,6 +713,7 @@ void page_walk_tracker::initiate_multilevel_walk(
       get_page_fault_latency(vpn, page_size) + latpc_extra_latency;
   pw.page_fault_complete_cycle = 0;
   pw.latp_fill_vpns = build_latp_fill_vpns(vpn, latp_info);
+  pw.latp_info = latp_info;
 
   // Initialize multi-level walk state
   // x86-64 page table walk depth depends on page size:
@@ -757,6 +787,7 @@ bool page_walk_tracker::initiate_parallel_walk(
   req.enqueue_cycle = cycle;
   req.priority = 0;  // Default priority
   req.latp_fill_vpns = build_latp_fill_vpns(vpn, latp_info);
+  req.latp_info = latp_info;
 
   // Determine walk depth based on page size
   if (page_size == PAGE_2MB) {
@@ -1026,6 +1057,7 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
       walker.walker_id = idle_slot;
       walker.start_cycle = current_cycle;
       walker.latp_fill_vpns = req.latp_fill_vpns;
+      walker.latp_info = req.latp_info;
 
       // Initialize level state
       for (unsigned i = 0; i < 4; i++) {
@@ -1051,7 +1083,8 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
       if (walker.page_fault_complete_cycle > 0) {
         if (current_cycle >= walker.page_fault_complete_cycle) {
           completed_walks.push_back(
-              make_completed_page_walk(walker.vpn, walker.latp_fill_vpns));
+              make_completed_page_walk(walker.vpn, walker.latp_fill_vpns,
+                                       walker.latp_info));
           walker.active = false;
           m_parallel_walks_completed++;
           m_total_walks_completed++;
@@ -1125,7 +1158,8 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
                 current_cycle + walker.page_fault_latency;
           } else {
             completed_walks.push_back(
-                make_completed_page_walk(walker.vpn, walker.latp_fill_vpns));
+                make_completed_page_walk(walker.vpn, walker.latp_fill_vpns,
+                                         walker.latp_info));
             // Note: Parallel walkers manage their own state and should NOT
             // add to m_pending_walks (that's for sequential walkers only).
             walker.active = false;
@@ -1160,7 +1194,7 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
     if (pw.page_fault_complete_cycle > 0) {
       if (pw.page_fault_complete_cycle <= current_cycle) {
         completed_walks.push_back(
-            make_completed_page_walk(pw.vpn, pw.latp_fill_vpns));
+            make_completed_page_walk(pw.vpn, pw.latp_fill_vpns, pw.latp_info));
         m_total_walks_completed++;
         it = m_pending_walks.erase(it);
       } else {
@@ -1213,8 +1247,8 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
                 current_cycle + pw.page_fault_latency;
             ++it;
           } else {
-            completed_walks.push_back(
-                make_completed_page_walk(pw.vpn, pw.latp_fill_vpns));
+              completed_walks.push_back(
+                make_completed_page_walk(pw.vpn, pw.latp_fill_vpns, pw.latp_info));
             m_total_walks_completed++;
             it = m_pending_walks.erase(it);
           }
@@ -1226,8 +1260,8 @@ std::list<completed_page_walk> page_walk_tracker::cycle(
       // Single-level page walk (legacy)
       if (pw.completion_cycle <= current_cycle) {
         // Page walk completed
-        completed_walks.push_back(
-            make_completed_page_walk(pw.vpn, pw.latp_fill_vpns));
+          completed_walks.push_back(
+            make_completed_page_walk(pw.vpn, pw.latp_fill_vpns, pw.latp_info));
         m_total_walks_completed++;
         it = m_pending_walks.erase(it);
       } else {
@@ -1446,6 +1480,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_mem_req_trace_fp = NULL;
   m_mem_req_trace_gzfp = NULL;
   m_mem_req_trace_use_gzip = false;
+  m_latp_trace_fp = NULL;
 
   // Optional per-L1 TLB trace (enable with ACCELSIM_L1_TLB_TRACE_FILE=<prefix>)
   const bool is_l1_tlb = m_is_l1_tlb;
@@ -1541,6 +1576,34 @@ void tlb_tag_array::set_page_walk_config(const page_walk_config &pw_config) {
     m_page_walk_tracker.set_page_fault_latencies(m_page_fault_latency_4kb,
                                                  m_page_fault_latency_2mb);
   }
+
+  const char *latp_trace_prefix = getenv("ACCELSIM_LATP_TRACE_FILE");
+  if (latp_trace_prefix && latp_trace_prefix[0] != '\0') {
+    const char *benchmark_tag = getenv("ACCELSIM_BENCHMARK_TAG");
+    const std::string tag =
+        (benchmark_tag && benchmark_tag[0] != '\0')
+            ? std::string(benchmark_tag)
+            : std::string("unknown-benchmark");
+    const std::string stem = path_basename(std::string(latp_trace_prefix));
+    const std::string trace_dir = "/accel-sim/log_files/latPC_debug";
+    mkdir(trace_dir.c_str(), 0777);
+    std::string trace_path = trace_dir + "/" + tag + "_" + stem + ".latp." +
+                             m_name + ".csv";
+    m_latp_trace_fp = fopen(trace_path.c_str(), "w");
+    if (m_latp_trace_fp) {
+      const char *header =
+          "cycle,core,tlb,phase,walk_vpn,base_vpn,stride,index,valid_mask,"
+          "fill_count,pte_slots,fill_vpns\n";
+      fputs(header, m_latp_trace_fp);
+      fflush(m_latp_trace_fp);
+      printf("Enabled LATP trace for %s -> %s\n", m_name.c_str(),
+             trace_path.c_str());
+    } else {
+      fprintf(stderr,
+              "WARNING: Could not open LATP trace file '%s' for %s: %s\n",
+              trace_path.c_str(), m_name.c_str(), strerror(errno));
+    }
+  }
 }
 
 void tlb_tag_array::set_page_fault_latencies(unsigned latency_4kb,
@@ -1587,6 +1650,10 @@ void tlb_tag_array::close_trace_files() {
   if (m_mem_req_trace_gzfp) {
     gzclose(m_mem_req_trace_gzfp);
     m_mem_req_trace_gzfp = NULL;
+  }
+  if (m_latp_trace_fp) {
+    fclose(m_latp_trace_fp);
+    m_latp_trace_fp = NULL;
   }
 }
 
@@ -2165,6 +2232,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
               m_forwarded_set_miss_count[set_idx]++;
             }
           }
+          emit_latp_trace("issue", cycle, vpn, reg_info,
+                          build_latp_fill_vpns(vpn, reg_info));
         } else {
           // Sequential multi-level walk
           m_page_walk_tracker.initiate_multilevel_walk(
@@ -2177,6 +2246,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
               m_forwarded_set_miss_count[set_idx]++;
             }
           }
+          emit_latp_trace("issue", cycle, vpn, reg_info,
+                          build_latp_fill_vpns(vpn, reg_info));
         }
       } else {
         // Legacy single-level walk
@@ -2189,6 +2260,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
             m_forwarded_set_miss_count[set_idx]++;
           }
         }
+        emit_latp_trace("issue", cycle, vpn, reg_info,
+                        build_latp_fill_vpns(vpn, reg_info));
       }
 
       update_stats(false, true, false, count_unique_l1_access);
@@ -2254,16 +2327,22 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
           update_stats(false, false, true, count_unique_l1_access);
           return return_status(TLB_PAGE_WALK_QUEUE_FULL);
         }
+        emit_latp_trace("issue", cycle, vpn, reg_info,
+                        build_latp_fill_vpns(vpn, reg_info));
       } else {
         // Sequential multi-level walk
         m_page_walk_tracker.initiate_multilevel_walk(
             vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
             latpc_extra_latency, reg_info);
+        emit_latp_trace("issue", cycle, vpn, reg_info,
+                        build_latp_fill_vpns(vpn, reg_info));
       }
     } else {
       // Legacy single-level walk
       m_page_walk_tracker.initiate_walk(
           vpn, mf, cycle, m_config.get_miss_penalty() + latpc_extra_latency);
+      emit_latp_trace("issue", cycle, vpn, reg_info,
+                      build_latp_fill_vpns(vpn, reg_info));
     }
 
     update_stats(false, true, false, count_unique_l1_access);
@@ -2412,6 +2491,29 @@ void tlb_tag_array::emit_l1_access_trace(
   } else {
     fputs(line, m_l1_trace_fp);
   }
+}
+
+void tlb_tag_array::emit_latp_trace(
+    const char *phase, unsigned long long cycle, new_addr_type walk_vpn,
+    const latpc_regularity_info &info,
+    const std::vector<new_addr_type> &fill_vpns) {
+  if (!m_latp_trace_fp) {
+    return;
+  }
+  if (!latp_walk_enabled(info)) {
+    return;
+  }
+
+  const std::string slots = join_pt_slots(fill_vpns);
+  const std::string vpns = join_vpns_hex(fill_vpns);
+  char line[2048];
+  snprintf(line, sizeof(line),
+           "%llu,%u,%s,%s,0x%llx,0x%llx,%d,%u,0x%x,%zu,%s,%s\n", cycle,
+           m_core_id, m_name.c_str(), phase, (unsigned long long)walk_vpn,
+           (unsigned long long)info.base_vpn, info.stride, info.index,
+           info.valid_mask, fill_vpns.size(), slots.c_str(), vpns.c_str());
+  fputs(line, m_latp_trace_fp);
+  fflush(m_latp_trace_fp);
 }
 
 new_addr_type tlb_tag_array::translate(new_addr_type vaddr) const {
@@ -2590,6 +2692,8 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
        it != completed_walks.end(); ++it) {
     const completed_page_walk &completed_walk = *it;
     const size_t fill_count = completed_walk.fill_vpns.size();
+    emit_latp_trace("complete", current_cycle, completed_walk.walk_vpn,
+                    completed_walk.latp_info, completed_walk.fill_vpns);
 
     m_latpc_completed_walks++;
     m_latpc_total_fill_vpns += fill_count;
