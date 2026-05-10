@@ -286,6 +286,7 @@ struct page_walk_request {
   unsigned long long enqueue_cycle; // Cycle when enqueued
   unsigned priority;               // Priority for scheduling (higher = more urgent)
   std::vector<new_addr_type> latp_fill_vpns; // Demand+prefetch VPNs satisfied by this walk
+  latpc_regularity_info latp_info; // Regularity metadata used to derive the fill set
 };
 
 struct completed_page_walk {
@@ -293,6 +294,7 @@ struct completed_page_walk {
 
   new_addr_type walk_vpn;                // VPN token used to release the MSHR entry
   std::vector<new_addr_type> fill_vpns;  // All VPNs returned by this PTW
+  latpc_regularity_info latp_info;       // Metadata used to derive the fill set
 };
 
 // Page walk queue - manages pending page walk requests
@@ -511,6 +513,7 @@ class page_walk_tracker {
     unsigned page_fault_latency; // Extra latency after walk completion
     unsigned long long page_fault_complete_cycle; // 0 means no fault stage pending
     std::vector<new_addr_type> latp_fill_vpns;
+    latpc_regularity_info latp_info;
   };
 
   // Parallel page walk state - tracks concurrent walks
@@ -543,6 +546,7 @@ class page_walk_tracker {
     mem_fetch *mf;                    // Associated memory fetch
     bool active;                      // Is this walker slot active?
     std::vector<new_addr_type> latp_fill_vpns;
+    latpc_regularity_info latp_info;
 
     // Per-level state
     unsigned long long level_start_cycle[4];
@@ -891,6 +895,10 @@ class tlb_tag_array {
                             enum tlb_request_status state_status);
   void emit_mem_request_trace(new_addr_type vaddr, mem_fetch *mf,
                               unsigned long long cycle);
+  void emit_latp_trace(const char *phase, unsigned long long cycle,
+                       new_addr_type walk_vpn,
+                       const latpc_regularity_info &info,
+                       const std::vector<new_addr_type> &fill_vpns);
 
   // Simulate address translation (identity mapping for now)
   new_addr_type simulate_translation(new_addr_type vpn) const {
@@ -1034,6 +1042,7 @@ class tlb_tag_array {
   FILE *m_mem_req_trace_fp;
   gzFile m_mem_req_trace_gzfp;
   bool m_mem_req_trace_use_gzip;
+  FILE *m_latp_trace_fp;
 };
 
 #endif  // GPU_TLB_H

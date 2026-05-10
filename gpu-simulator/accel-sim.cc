@@ -1,10 +1,80 @@
 #include "accel-sim.h"
 #include "accelsim_version.h"
 
+#include <cstdlib>
+#include <string>
+
+namespace {
+
+std::string sanitize_benchmark_tag(const std::string &tag) {
+  std::string out;
+  out.reserve(tag.size());
+  for (size_t i = 0; i < tag.size(); ++i) {
+    const char c = tag[i];
+    const bool keep =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+    out.push_back(keep ? c : '_');
+  }
+  return out.empty() ? std::string("unknown-benchmark") : out;
+}
+
+std::string derive_benchmark_tag_from_trace(const char *trace_path_cstr) {
+  if (trace_path_cstr == NULL || trace_path_cstr[0] == '\0') {
+    return "unknown-benchmark";
+  }
+
+  std::string trace_path(trace_path_cstr);
+  while (!trace_path.empty() && trace_path[trace_path.size() - 1] == '/') {
+    trace_path.erase(trace_path.size() - 1);
+  }
+
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (start < trace_path.size()) {
+    size_t slash = trace_path.find('/', start);
+    std::string part = trace_path.substr(start, slash - start);
+    if (!part.empty()) {
+      parts.push_back(part);
+    }
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+
+  if (parts.size() >= 4 && parts.back() == "kernelslist.g" &&
+      parts[parts.size() - 2] == "traces") {
+    return sanitize_benchmark_tag(parts[parts.size() - 4]);
+  }
+
+  if (parts.size() >= 2) {
+    return sanitize_benchmark_tag(parts[parts.size() - 2]);
+  }
+
+  return sanitize_benchmark_tag(parts.empty() ? std::string("unknown-benchmark")
+                                              : parts.back());
+}
+
+void export_benchmark_tag(const char *trace_path_cstr) {
+  const std::string tag = derive_benchmark_tag_from_trace(trace_path_cstr);
+  setenv("ACCELSIM_BENCHMARK_TAG", tag.c_str(), 1);
+}
+
+const char *find_trace_arg(int argc, const char **argv) {
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::string(argv[i]) == "-trace") {
+      return argv[i + 1];
+    }
+  }
+  return NULL;
+}
+
+}  // namespace
+
 accel_sim_framework::accel_sim_framework(std::string config_file,
                                           std::string trace_file) {
   std::cout << "Accel-Sim [build " << g_accelsim_version << "]";
   m_gpgpu_context = new gpgpu_context();
+  export_benchmark_tag(trace_file.c_str());
 
   // mimic argv
   unsigned argc = 5;
@@ -25,6 +95,7 @@ accel_sim_framework::accel_sim_framework(std::string config_file,
 accel_sim_framework::accel_sim_framework(int argc, const char **argv) {
   std::cout << "Accel-Sim [build " << g_accelsim_version << "]";
   m_gpgpu_context = new gpgpu_context();
+  export_benchmark_tag(find_trace_arg(argc, argv));
 
   m_gpgpu_sim =
       gpgpu_trace_sim_init_perf_model(argc, argv, m_gpgpu_context, &tconfig);
