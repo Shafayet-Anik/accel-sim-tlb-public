@@ -1748,10 +1748,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   // translation was evicted after the walk completed (orphan condition). In
   // that case fall through to the slow path so the orphan-recovery logic
   // (below) can re-forward the request and rebuild backend state.
+  // Fast retry path: if this mf is already tracked in any MSHR entry (compressed
+  // or uncompressed) and L2 still has an active walk/MSHR for the VPN, return
+  // TLB_MISS_PENDING without running classify() or any other slow-path work.
+  // has_any_request() is key-agnostic so it correctly covers LATC-compressed
+  // entries that the old probe(vpn, uncompressed_key) would silently miss.
   if (m_is_l1_tlb && mf != NULL && m_mshrs != NULL && m_l2_tlb != NULL) {
-    tlb_mshr_table::request_key fast_key;
-    if (m_mshrs->probe(vpn, fast_key) &&
-        m_mshrs->has_request(vpn, mf, fast_key) &&
+    if (m_mshrs->has_any_request(mf) &&
         m_l2_tlb->probe(vaddr) != TLB_HIT) {
       const bool l2_has_pending_walk =
           m_l2_tlb->m_page_walk_tracker.is_walk_pending(vpn);
@@ -3750,6 +3753,25 @@ bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf,
   for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
        it != entry.m_list.end(); ++it) {
     if (*it == mf) return true;
+  }
+  return false;
+}
+
+bool tlb_mshr_table::has_any_request(mem_fetch *mf) const {
+  for (table::const_iterator it = m_data.begin(); it != m_data.end(); ++it) {
+    const std::list<mem_fetch *> &lst = it->second.m_list;
+    for (std::list<mem_fetch *>::const_iterator jt = lst.begin();
+         jt != lst.end(); ++jt) {
+      if (*jt == mf) return true;
+    }
+  }
+  for (compressed_table::const_iterator it = m_compressed_data.begin();
+       it != m_compressed_data.end(); ++it) {
+    const std::list<mem_fetch *> &lst = it->second.m_list;
+    for (std::list<mem_fetch *>::const_iterator jt = lst.begin();
+         jt != lst.end(); ++jt) {
+      if (*jt == mf) return true;
+    }
   }
   return false;
 }

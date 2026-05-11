@@ -658,6 +658,10 @@ class tlb_mshr_table {
   // Check if this exact request is already merged for the matching entry.
   bool has_request(new_addr_type vpn, mem_fetch *mf, const request_key &key) const;
 
+  // Key-agnostic check: is this mf tracked in any entry (compressed or not)?
+  // Used by the fast retry path to avoid calling classify() on every retry.
+  bool has_any_request(mem_fetch *mf) const;
+
   // Check if can allocate/merge for this request.
   bool full(new_addr_type vpn, const request_key &key) const;
 
