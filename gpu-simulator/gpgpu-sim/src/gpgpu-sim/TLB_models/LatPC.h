@@ -13,26 +13,23 @@
 
 enum latpc_model_mode_t {
   LATPC_MODEL_BASE = 0,
-  LATPC_MODEL_LATENCY,
-  LATPC_MODEL_REGULARITY
+  LATPC_MODEL_LATC,        // regularity detector + compressed MSHR only
+  LATPC_MODEL_LATP,        // regularity detector + multi-fill PTW only
+  LATPC_MODEL_REGULARITY,  // full LATPC: LATC + LATP
 };
 
 // Standalone LatPC configuration.
 // Config format:
-//   - "none"|"off"|"base"        : baseline (disabled)
-//   - "on"|"latency"|"1"         : legacy latency model
-//   - "latpc"|"regularity"        : Regularity Detector + LATC mode
-//   - "<entries>:<assoc>:<pc_shift>:<max_adjust>" : latency model params
+//   - "none"|"off"|"base"          : baseline (disabled)
+//   - "latc"                       : compressed MSHR only (regularity on)
+//   - "latp"                       : multi-fill PTW only (regularity on)
+//   - "latpc"|"regularity"         : full LATPC (LATC + LATP)
 class latpc_config {
  public:
   latpc_config() {
     m_config_string = NULL;
     m_enabled = false;
     m_mode = LATPC_MODEL_BASE;
-    m_entries = 1024;
-    m_assoc = 8;
-    m_pc_shift = 2;
-    m_max_adjust = 40;
   }
 
 #if GPGPUSIM_ENABLE_LATPC
@@ -49,28 +46,33 @@ class latpc_config {
 #endif
 
   bool enabled() const { return m_enabled; }
-  bool latency_predictor_enabled() const {
-    return m_enabled && m_mode == LATPC_MODEL_LATENCY;
-  }
-  bool regularity_mshr_enabled() const {
-    return m_enabled && m_mode == LATPC_MODEL_REGULARITY;
-  }
-  latpc_model_mode_t mode() const { return m_mode; }
+  bool latency_predictor_enabled() const { return false; }
 
-  unsigned entries() const { return m_entries; }
-  unsigned assoc() const { return m_assoc; }
-  unsigned pc_shift() const { return m_pc_shift; }
-  int max_adjust() const { return m_max_adjust; }
+  // LATC: compressed MSHR entries that aggregate a regularity group.
+  bool latc_enabled() const {
+    return m_enabled &&
+           (m_mode == LATPC_MODEL_LATC || m_mode == LATPC_MODEL_REGULARITY);
+  }
+  // LATP: PTW fills multiple VPNs from one walk based on regularity.
+  bool latp_enabled() const {
+    return m_enabled &&
+           (m_mode == LATPC_MODEL_LATP || m_mode == LATPC_MODEL_REGULARITY);
+  }
+  // Regularity detector must run if either LATC or LATP is on.
+  bool regularity_detector_enabled() const {
+    return latc_enabled() || latp_enabled();
+  }
+  // Backward-compat alias: tied to LATC since callers use it to gate the
+  // compressed-MSHR bookkeeping.
+  bool regularity_mshr_enabled() const { return latc_enabled(); }
+
+  latpc_model_mode_t mode() const { return m_mode; }
 
   char *m_config_string;
 
  private:
   bool m_enabled;
   latpc_model_mode_t m_mode;
-  unsigned m_entries;
-  unsigned m_assoc;
-  unsigned m_pc_shift;
-  int m_max_adjust;
 };
 
 class LatPC {

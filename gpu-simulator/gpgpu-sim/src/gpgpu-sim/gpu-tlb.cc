@@ -1620,7 +1620,7 @@ void tlb_tag_array::set_latpc_config(const latpc_config &latpc_cfg) {
   m_latpc_config = latpc_cfg;
   m_latpc_model.configure(latpc_cfg);
   if (m_mshrs) {
-    m_mshrs->set_latpc_compression(latpc_cfg.regularity_mshr_enabled());
+    m_mshrs->set_latpc_compression(latpc_cfg.latc_enabled());
   }
 }
 
@@ -1773,43 +1773,6 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   bool l1_classification_valid = false;
   bool count_forwarded_l2_request = false;
   bool count_unique_l1_access = true;
-  const unsigned long long request_pc = (mf != NULL) ? mf->get_pc() : 0;
-  const page_size_t page_size = m_config.get_page_size_type();
-  auto get_walk_base_latency = [&]() -> unsigned {
-    if (!m_page_walk_config.is_enabled()) {
-      return m_config.get_miss_penalty();
-    }
-
-    unsigned levels = 4;
-    if (page_size == PAGE_2MB) {
-      levels = 3;
-    } else if (page_size == PAGE_1GB) {
-      levels = 2;
-    }
-
-    unsigned total = 0;
-    for (unsigned i = 0; i < levels; ++i) {
-      total += m_page_walk_config.get_level_latency(i);
-    }
-    return total;
-  };
-  auto get_latpc_walk_adjust = [&](unsigned base_latency) -> unsigned {
-    if (!m_latpc_model.enabled()) {
-      return 0;
-    }
-
-    unsigned predicted =
-        m_latpc_model.predict_latency(request_pc, (uint64_t)vpn, base_latency);
-
-    // Conservative online update: repeated misses for same PC/VPN increase
-    // predicted walk penalty over time.
-    m_latpc_model.update(request_pc, (uint64_t)vpn, 1, cycle);
-
-    if (predicted <= base_latency) {
-      return 0;
-    }
-    return predicted - base_latency;
-  };
   if (is_l1_tlb && mf != NULL && !mf->is_mem_req_trace_emitted()) {
     emit_mem_request_trace(vaddr, mf, cycle);
     mf->mark_mem_req_trace_emitted();
@@ -1941,13 +1904,16 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
     }
 
+    // Run the regularity detector if either LATC (compressed MSHR) or LATP
+    // (multi-fill PTW) is enabled. Gate the two downstream uses separately.
     latpc_regularity_info reg_info;
     tlb_mshr_table::request_key req_key;
-    if (m_latpc_config.regularity_mshr_enabled() && mf != NULL) {
+    if (m_latpc_config.regularity_detector_enabled() && mf != NULL) {
       reg_info = m_latpc_regularity_detector.classify(
           mf->get_inst(), mf->get_access_warp_mask(), vpn,
           m_config.get_page_offset_bits());
-      if (reg_info.valid && reg_info.compressible && reg_info.stride != 0 &&
+      if (m_latpc_config.latc_enabled() && reg_info.valid &&
+          reg_info.compressible && reg_info.stride != 0 &&
           reg_info.index < 32) {
         req_key.use_compression = true;
         req_key.base_vpn = reg_info.base_vpn;
@@ -2147,12 +2113,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (m_mshrs) {
     latpc_regularity_info reg_info;
     tlb_mshr_table::request_key req_key;
-    if (m_latpc_config.regularity_mshr_enabled() && mf != NULL) {
+    if (m_latpc_config.regularity_detector_enabled() && mf != NULL) {
       reg_info =
           m_latpc_regularity_detector.classify(
               mf->get_inst(), mf->get_access_warp_mask(), vpn,
               m_config.get_page_offset_bits());
-      if (reg_info.valid && reg_info.compressible && reg_info.stride != 0 &&
+      if (m_latpc_config.latc_enabled() && reg_info.valid &&
+          reg_info.compressible && reg_info.stride != 0 &&
           reg_info.index < 32) {
         req_key.use_compression = true;
         req_key.base_vpn = reg_info.base_vpn;
@@ -2203,16 +2170,22 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         if (!is_l1_tlb) m_miss_count_since_last_sample++;
       }
 
+      // LATP gate: only let the PTW fill multiple VPNs when LATP is on.
+      // req_key (for LATC) was already populated from the original reg_info,
+      // so it's safe to mask compressibility here without affecting the MSHR.
+      latpc_regularity_info walk_info = reg_info;
+      if (!m_latpc_config.latp_enabled()) {
+        walk_info.compressible = false;
+      }
+
       // Initiate page walk (parallel if enabled, otherwise sequential)
-      const unsigned walk_base_latency = get_walk_base_latency();
-      const unsigned latpc_extra_latency =
-          get_latpc_walk_adjust(walk_base_latency);
+      const unsigned latpc_extra_latency = 0;
       if (m_page_walk_config.is_enabled()) {
         if (m_page_walk_config.is_parallel_walkers_enabled()) {
           // Try parallel walk
           bool success = m_page_walk_tracker.initiate_parallel_walk(
               vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
-              latpc_extra_latency, reg_info);
+              latpc_extra_latency, walk_info);
           if (!success) {
             // Roll back the just-added MSHR entry because no walk was enqueued.
             m_mshrs->remove(vpn, mf, req_key);
@@ -2232,13 +2205,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
               m_forwarded_set_miss_count[set_idx]++;
             }
           }
-          emit_latp_trace("issue", cycle, vpn, reg_info,
-                          build_latp_fill_vpns(vpn, reg_info));
+          emit_latp_trace("issue", cycle, vpn, walk_info,
+                          build_latp_fill_vpns(vpn, walk_info));
         } else {
           // Sequential multi-level walk
           m_page_walk_tracker.initiate_multilevel_walk(
               vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
-              latpc_extra_latency, reg_info);
+              latpc_extra_latency, walk_info);
           if (is_shared_l2) {
             m_forwarded_miss_count++;
             unsigned set_idx = get_set_index(vpn);
@@ -2246,8 +2219,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
               m_forwarded_set_miss_count[set_idx]++;
             }
           }
-          emit_latp_trace("issue", cycle, vpn, reg_info,
-                          build_latp_fill_vpns(vpn, reg_info));
+          emit_latp_trace("issue", cycle, vpn, walk_info,
+                          build_latp_fill_vpns(vpn, walk_info));
         }
       } else {
         // Legacy single-level walk
@@ -2260,8 +2233,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
             m_forwarded_set_miss_count[set_idx]++;
           }
         }
-        emit_latp_trace("issue", cycle, vpn, reg_info,
-                        build_latp_fill_vpns(vpn, reg_info));
+        emit_latp_trace("issue", cycle, vpn, walk_info,
+                        build_latp_fill_vpns(vpn, walk_info));
       }
 
       update_stats(false, true, false, count_unique_l1_access);
@@ -2286,7 +2259,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   } else {
     // Legacy mode: No MSHR, use old page walk tracker coalescing
     latpc_regularity_info reg_info;
-    if (m_latpc_config.regularity_mshr_enabled() && mf != NULL) {
+    if (m_latpc_config.regularity_detector_enabled() && mf != NULL) {
       reg_info = m_latpc_regularity_detector.classify(
           mf->get_inst(), mf->get_access_warp_mask(), vpn,
           m_config.get_page_offset_bits());
@@ -2311,38 +2284,42 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (!is_l1_tlb) m_miss_count_since_last_sample++;
     }
 
+    // LATP gate: only let the PTW fill multiple VPNs when LATP is on.
+    latpc_regularity_info walk_info = reg_info;
+    if (!m_latpc_config.latp_enabled()) {
+      walk_info.compressible = false;
+    }
+
     // Initiate page walk (parallel if enabled, otherwise sequential)
-    const unsigned walk_base_latency = get_walk_base_latency();
-    const unsigned latpc_extra_latency =
-        get_latpc_walk_adjust(walk_base_latency);
+    const unsigned latpc_extra_latency = 0;
     if (m_page_walk_config.is_enabled()) {
       if (m_page_walk_config.is_parallel_walkers_enabled()) {
         // Try parallel walk
         bool success = m_page_walk_tracker.initiate_parallel_walk(
             vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
-            latpc_extra_latency, reg_info);
+            latpc_extra_latency, walk_info);
         if (!success) {
           // Queue full, return stall status
           m_stall_count++;
           update_stats(false, false, true, count_unique_l1_access);
           return return_status(TLB_PAGE_WALK_QUEUE_FULL);
         }
-        emit_latp_trace("issue", cycle, vpn, reg_info,
-                        build_latp_fill_vpns(vpn, reg_info));
+        emit_latp_trace("issue", cycle, vpn, walk_info,
+                        build_latp_fill_vpns(vpn, walk_info));
       } else {
         // Sequential multi-level walk
         m_page_walk_tracker.initiate_multilevel_walk(
             vpn, mf, cycle, m_page_walk_config, m_config.get_page_size_type(),
-            latpc_extra_latency, reg_info);
-        emit_latp_trace("issue", cycle, vpn, reg_info,
-                        build_latp_fill_vpns(vpn, reg_info));
+            latpc_extra_latency, walk_info);
+        emit_latp_trace("issue", cycle, vpn, walk_info,
+                        build_latp_fill_vpns(vpn, walk_info));
       }
     } else {
       // Legacy single-level walk
       m_page_walk_tracker.initiate_walk(
           vpn, mf, cycle, m_config.get_miss_penalty() + latpc_extra_latency);
-      emit_latp_trace("issue", cycle, vpn, reg_info,
-                      build_latp_fill_vpns(vpn, reg_info));
+      emit_latp_trace("issue", cycle, vpn, walk_info,
+                      build_latp_fill_vpns(vpn, walk_info));
     }
 
     update_stats(false, true, false, count_unique_l1_access);
@@ -3279,8 +3256,7 @@ void tlb_tag_array::print(FILE *fp) const {
   }
 
   const bool show_latpc_stats =
-      m_latpc_model.enabled() ||
-      m_latpc_config.regularity_mshr_enabled() ||
+      m_latpc_config.regularity_detector_enabled() ||
       m_latpc_compressed_group_allocations > 0 ||
       m_latpc_compressed_group_merges > 0 ||
       m_latpc_completed_walks > 0 ||
@@ -3291,10 +3267,10 @@ void tlb_tag_array::print(FILE *fp) const {
   if (show_latpc_stats) {
     fprintf(fp, "\n--- LATPC Statistics ---\n");
     fprintf(fp, "LATPC Mode:                  %s\n", m_latpc_config.mode_name());
-    fprintf(fp, "LATPC Latency Model Enabled: %u\n",
-            m_latpc_model.enabled() ? 1u : 0u);
-    fprintf(fp, "LATPC Regularity Enabled:    %u\n",
-            m_latpc_config.regularity_mshr_enabled() ? 1u : 0u);
+    fprintf(fp, "LATC Enabled:                %u\n",
+            m_latpc_config.latc_enabled() ? 1u : 0u);
+    fprintf(fp, "LATP Enabled:                %u\n",
+            m_latpc_config.latp_enabled() ? 1u : 0u);
     fprintf(fp, "LATPC Compressed Groups:     %llu\n",
             m_latpc_compressed_group_allocations);
     fprintf(fp, "LATPC Group Merges:          %llu\n",
@@ -3699,6 +3675,14 @@ void tlb_tag_array::update_stats(bool hit, bool miss, bool stall,
 
 namespace {
 
+// LATPC paper §5.1: a single compressed L1 MSHR entry represents up to 32
+// outstanding misses sharing one <Base VPN, Stride>. The baseline TLB MSHR's
+// max_merge (typically 4) caps the per-VPN merge depth and is far too small
+// for an entry that is supposed to aggregate a whole warp's regularity group.
+// Use 32 (the valid_mask width) as the compressed-entry cap regardless of the
+// configured baseline max_merge.
+constexpr unsigned kLatpcCompressedMaxMerge = 32;
+
 bool mshr_use_compression(bool compression_enabled,
                           const tlb_mshr_table::request_key &key) {
   return compression_enabled && key.use_compression && key.stride != 0 &&
@@ -3779,7 +3763,7 @@ bool tlb_mshr_table::full(new_addr_type vpn, const request_key &key) const {
 
     if (iter != m_compressed_data.end()) {
       const mshr_entry &entry = iter->second;
-      return entry.m_list.size() >= m_max_merged;
+      return entry.m_list.size() >= kLatpcCompressedMaxMerge;
     }
 
     const size_t total_entries = m_data.size() + m_compressed_data.size();
@@ -3806,7 +3790,7 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
     compressed_table::iterator iter = m_compressed_data.find(tag);
     if (iter != m_compressed_data.end()) {
       mshr_entry &entry = iter->second;
-      assert(entry.m_list.size() < m_max_merged);
+      assert(entry.m_list.size() < kLatpcCompressedMaxMerge);
       entry.m_list.push_back(mf);
       entry.m_valid_mask |= key.valid_mask;
       entry.m_valid_mask |= mshr_index_to_bit(key.index);
