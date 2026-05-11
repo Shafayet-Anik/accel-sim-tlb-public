@@ -5,22 +5,12 @@
 #include <assert.h>
 #include <stdlib.h>
 
-namespace {
-
-unsigned floor_pow2(unsigned x) {
-  unsigned p = 1;
-  while ((p << 1) > p && (p << 1) <= x) {
-    p <<= 1;
-  }
-  return p;
-}
-
-}  // namespace
-
 const char *latpc_config::mode_name() const {
   switch (m_mode) {
-    case LATPC_MODEL_LATENCY:
-      return "latency";
+    case LATPC_MODEL_LATC:
+      return "latc";
+    case LATPC_MODEL_LATP:
+      return "latp";
     case LATPC_MODEL_REGULARITY:
       return "regularity";
     case LATPC_MODEL_BASE:
@@ -44,9 +34,15 @@ void latpc_config::init(const char *cfg) {
 
   m_config_string = const_cast<char *>(cfg);
 
-  if (!strcmp(cfg, "on") || !strcmp(cfg, "1") || !strcmp(cfg, "latency")) {
+  if (!strcmp(cfg, "latc")) {
     m_enabled = true;
-    m_mode = LATPC_MODEL_LATENCY;
+    m_mode = LATPC_MODEL_LATC;
+    return;
+  }
+
+  if (!strcmp(cfg, "latp")) {
+    m_enabled = true;
+    m_mode = LATPC_MODEL_LATP;
     return;
   }
 
@@ -56,27 +52,9 @@ void latpc_config::init(const char *cfg) {
     return;
   }
 
-  unsigned entries = 0;
-  unsigned assoc = 0;
-  unsigned pc_shift = 0;
-  int max_adjust = 0;
-  int ntok =
-      sscanf(cfg, "%u:%u:%u:%d", &entries, &assoc, &pc_shift, &max_adjust);
-
-  if (ntok == 4 && entries > 0 && assoc > 0 && assoc <= entries) {
-    m_entries = entries;
-    m_assoc = assoc;
-    m_pc_shift = pc_shift;
-    m_max_adjust = max_adjust;
-    m_enabled = true;
-    m_mode = LATPC_MODEL_LATENCY;
-    return;
-  }
-
   fprintf(stderr,
           "Warning: invalid LatPC config '%s'. Disabling LatPC. "
-          "Expected one of {base|latpc|on|<entries>:<assoc>:<pc_shift>:"
-          "<max_adjust>}\n",
+          "Expected one of {base|latc|latp|latpc}\n",
           cfg);
 }
 
@@ -106,58 +84,14 @@ LatPC::LatPC(const latpc_config &cfg) {
 }
 
 void LatPC::configure(const latpc_config &cfg) {
-  m_enabled = cfg.latency_predictor_enabled();
-  if (!m_enabled) {
-    reset();
-    return;
-  }
-
-  m_entries = cfg.entries();
-  m_assoc = cfg.assoc();
-  if (m_assoc == 0) {
-    m_assoc = 1;
-  }
-  if (m_entries == 0) {
-    m_entries = 1;
-  }
-  if (m_assoc > m_entries) {
-    m_assoc = m_entries;
-  }
-
-  // Keep table dimensions regular; truncate to a multiple of associativity.
-  m_entries = (m_entries / m_assoc) * m_assoc;
-  if (m_entries == 0) {
-    m_entries = m_assoc;
-  }
-
-  m_sets = m_entries / m_assoc;
-  if (m_sets == 0) {
-    m_sets = 1;
-    m_entries = m_assoc;
-  }
-
-  // Optional: keep set count power-of-two for stable indexing behavior.
-  unsigned pow2_sets = floor_pow2(m_sets);
-  if (pow2_sets > 0 && pow2_sets != m_sets) {
-    m_sets = pow2_sets;
-    m_entries = m_sets * m_assoc;
-  }
-
-  m_pc_shift = cfg.pc_shift();
-  m_max_adjust = cfg.max_adjust();
-  if (m_max_adjust < 0) {
-    m_max_adjust = 0;
-  }
-
+  (void)cfg;
+  m_enabled = false;
+  m_entries = 0;
+  m_assoc = 1;
+  m_sets = 0;
+  m_pc_shift = 2;
+  m_max_adjust = 0;
   m_table.clear();
-  m_table.resize(m_entries);
-  for (unsigned i = 0; i < m_entries; ++i) {
-    m_table[i].valid = false;
-    m_table[i].tag = 0;
-    m_table[i].weight = 0;
-    m_table[i].last_touch = 0;
-  }
-
   m_predict_calls = 0;
   m_predict_hits = 0;
   m_updates = 0;

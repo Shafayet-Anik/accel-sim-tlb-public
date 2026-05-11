@@ -378,18 +378,30 @@ make -j8 -C ./gpu-simulator GPGPUSIM_ENABLE_LATPC=1
 
 The build must include `-DGPGPUSIM_ENABLE_LATPC=1`. The default build keeps LatPC disabled.
 
+Both the LatPC-enabled and baseline builds produce a binary named `accel-sim.out`, so a second rebuild will overwrite the first. To keep both side-by-side, rename the LatPC build after the `make` step:
+
+```bash
+mv /accel-sim/gpu-simulator/bin/release/accel-sim.out \
+   /accel-sim/gpu-simulator/bin/release/accel-sim-latpc.out
+```
+
+Then later builds (e.g., a baseline `make` without `GPGPUSIM_ENABLE_LATPC=1`) drop a fresh `accel-sim.out` next to the saved `accel-sim-latpc.out`. Point each run command at the binary you want to use.
+
 **2. Enable LatPC at runtime**
 
-In `gpgpusim.config`, set:
+In `gpgpusim.config`, set one of the four modes (LATPC paper Fig 11 ablation lines map directly to these):
 
 ```bash
 -gpgpu_latpc_config latpc
 ```
 
 Supported modes:
-- `base`: baseline simulator behavior
-- `latency`: legacy latency-only LatPC model
-- `latpc`: regularity detector + compressed MSHR path + LATP/PTW multi-fill path
+- `base` (aliases: `off`, `none`, `basemodel`): baseline simulator behavior — no regularity detection, no compressed MSHR, no PTW multi-fill.
+- `latc`: regularity detector + **compressed MSHR only**. Each MSHR entry aggregates a regularity group; PTW still fills one VPN per walk. Use this to isolate the LATC speedup.
+- `latp`: regularity detector + **multi-fill PTW only**. Each PTW completion fills the demand VPN plus the regularity-derived prefetch VPNs; MSHR entries stay per-VPN. Use this to isolate the LATP speedup.
+- `latpc` (aliases: `regularity`): full LATPC — both LATC and LATP active. Matches the paper's headline configuration.
+
+For an ablation sweep on one workload, run the same trace four times changing only this line; the rest of the config and PTW latency settings stay identical, so the cycle-count differences attribute cleanly to LATC vs. LATP vs. both.
 
 **3. Run a benchmark in LatPC mode**
 
@@ -440,24 +452,24 @@ Important note:
 
 **5. Verify that LatPC is active**
 
-In the simulator log, check for:
+In the simulator log, check the `--- LATPC Statistics ---` block. Each mode shows up like this:
 
-```bash
-LATPC Mode: regularity
-LATPC Regularity Enabled: 1
-```
+| Mode               | `LATPC Mode:` | `LATC Enabled:` | `LATP Enabled:` |
+|--------------------|---------------|-----------------|-----------------|
+| `base`             | `base`        | `0`             | `0`             |
+| `latc`             | `latc`        | `1`             | `0`             |
+| `latp`             | `latp`        | `0`             | `1`             |
+| `latpc`            | `regularity`  | `1`             | `1`             |
 
-And inspect the `--- LATPC Statistics ---` block for non-zero values such as:
-
-- `LATPC Compressed Groups`
-- `LATPC Group Merges`
-- `LATPC Expanded Walks`
-- `LATPC Prefetch Fills`
+Mode-specific counters to look at:
+- LATC modes (`latc`, `latpc`): non-zero `LATPC Compressed Groups`, `LATPC Group Merges`.
+- LATP modes (`latp`, `latpc`): non-zero `LATPC Expanded Walks`, `LATPC Prefetch Fills`, `LATPC Total Filled VPNs`, and `LATPC Avg Fill VPNs/Walk` > 1.
+- Full `latpc`: all of the above plus `LATPC Avg Requests/Compressed Group` showing the merge rate per regularity group.
 
 For a quick check:
 
 ```bash
-rg -n "LATPC Mode:|LATPC Compressed Groups:|LATPC Prefetch Fills:|gpu_tot_ipc =" /accel-sim/log_files/<benchmark>_latpc.log
+rg -n "LATPC Mode:|LATC Enabled:|LATP Enabled:|LATPC Compressed Groups:|LATPC Prefetch Fills:|gpu_tot_ipc =" /accel-sim/log_files/<benchmark>_latpc.log
 ```
 
 #### Testing Strategies and Verification

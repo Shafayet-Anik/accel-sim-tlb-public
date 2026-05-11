@@ -479,7 +479,7 @@ void shader_core_config::reg_options(class OptionParser *opp) {
 
   option_parser_register(
       opp, "-gpgpu_latpc_config", OPT_CSTR, &m_latpc_config.m_config_string,
-      "LatPC model config {base|latpc|on|<entries>:<assoc>:<pc_shift>:<max_adjust>}",
+      "LatPC model config {base|latc|latp|latpc}",
       "none");
 
   option_parser_register(opp, "-gpgpu_perfect_mem", OPT_BOOL,
