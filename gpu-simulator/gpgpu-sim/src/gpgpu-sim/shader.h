@@ -2380,9 +2380,7 @@ class shader_core_ctx : public core_t {
   void mem_instruction_stats(const warp_inst_t &inst);
   unsigned get_translation_page_size_bytes() const;
   void decrement_atomic_count(unsigned wid, unsigned n);
-  void inc_store_req(unsigned warp_id) {
-    m_warp[warp_id]->inc_store_req();
-  }
+  void inc_store_req(unsigned warp_id);
   void dec_inst_in_pipeline(unsigned warp_id) {
     m_warp[warp_id]->dec_inst_in_pipeline();
   }  // also used in writeback()
@@ -2717,6 +2715,7 @@ class shader_core_ctx : public core_t {
   int test_res_bus(int latency);
   address_type next_pc(int tid) const;
   void fetch();
+  void recover_orphan_stores();
   void register_cta_thread_exit(unsigned cta_num, kernel_info_t *kernel);
 
   void decode();
@@ -2777,6 +2776,8 @@ class shader_core_ctx : public core_t {
 
   unsigned long long m_last_inst_gpu_sim_cycle;
   unsigned long long m_last_inst_gpu_tot_sim_cycle;
+
+  std::vector<unsigned long long> m_last_store_ack_cycle;
 
   // general information
   unsigned m_sid;  // shader id

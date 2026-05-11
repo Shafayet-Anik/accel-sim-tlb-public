@@ -1391,6 +1391,7 @@ void gpgpu_sim::init() {
   gpu_sim_cycle = 0;
   gpu_sim_insn = 0;
   last_gpu_sim_insn = 0;
+  deadlock_consecutive_no_progress_checks = 0;
   m_total_cta_launched = 0;
   gpu_completed_cta = 0;
   partiton_reqs_in_parallel = 0;
@@ -2662,12 +2663,47 @@ void gpgpu_sim::cycle() {
         if (!has_inflight_backend_work()) {
           gpu_deadlock = true;
         } else {
-          // Memory/TLB/interconnect backend still has inflight work;
-          // defer deadlock trigger and keep monitoring.
-          last_gpu_sim_insn = gpu_sim_insn;
+          // Backend has inflight work but no instruction progress.
+          // Allow up to 20 consecutive deferred checks (~1M cycles) before
+          // declaring deadlock; prevents indefinite masking when TLB walks
+          // cycle forever without warps making forward progress.
+          deadlock_consecutive_no_progress_checks++;
+          if (deadlock_consecutive_no_progress_checks >= 20) {
+            printf(
+                "GPGPU-Sim: WARNING — no instruction progress for %u "
+                "consecutive deadlock checks (%llu cycles) with inflight "
+                "backend work; forcing deadlock.\n",
+                deadlock_consecutive_no_progress_checks,
+                (unsigned long long)(gpu_sim_cycle - last_gpu_sim_insn));
+            gpu_deadlock = true;
+          }
         }
       } else {
         last_gpu_sim_insn = gpu_sim_insn;
+        deadlock_consecutive_no_progress_checks = 0;
+      }
+
+      // DEBUG: periodic stall diagnostic every 1M cycles
+      if (m_config.gpu_deadlock_debug && !(gpu_sim_cycle % 1000000)) {
+        bool icnt = icnt_busy();
+        bool l2tlb = m_L2_TLB && m_L2_TLB->has_inflight_translation();
+        bool l2tlb2mb = m_L2_TLB_2MB && m_L2_TLB_2MB->has_inflight_translation();
+        unsigned busy_parts = 0;
+        for (unsigned i = 0; i < m_memory_config->m_n_mem; ++i)
+          if (m_memory_partition_unit[i] && m_memory_partition_unit[i]->busy())
+            busy_parts++;
+        printf(
+            "GPGPU-Sim: [DIAG] cycle=%llu insn=%llu dlck_ctr=%u "
+            "icnt=%u mem_parts=%u/(%u) l2tlb=%u l2tlb2mb=%u\n",
+            (unsigned long long)gpu_sim_cycle,
+            (unsigned long long)gpu_sim_insn,
+            deadlock_consecutive_no_progress_checks,
+            icnt ? 1u : 0u,
+            busy_parts,
+            m_memory_config->m_n_mem,
+            l2tlb ? 1u : 0u,
+            l2tlb2mb ? 1u : 0u);
+        fflush(stdout);
       }
     }
     try_snap_shot(gpu_sim_cycle);
@@ -2861,12 +2897,20 @@ void sst_gpgpu_sim::SST_cycle() {
       if (!has_inflight_backend_work()) {
         gpu_deadlock = true;
       } else {
-        // Memory/TLB/interconnect backend still has inflight work;
-        // defer deadlock trigger and keep monitoring.
-        last_gpu_sim_insn = gpu_sim_insn;
+        deadlock_consecutive_no_progress_checks++;
+        if (deadlock_consecutive_no_progress_checks >= 50) {
+          printf(
+              "GPGPU-Sim: WARNING — no instruction progress for %u "
+              "consecutive deadlock checks (%llu cycles) with inflight "
+              "backend work; forcing deadlock.\n",
+              deadlock_consecutive_no_progress_checks,
+              (unsigned long long)(gpu_sim_cycle - last_gpu_sim_insn));
+          gpu_deadlock = true;
+        }
       }
     } else {
       last_gpu_sim_insn = gpu_sim_insn;
+      deadlock_consecutive_no_progress_checks = 0;
     }
   }
   try_snap_shot(gpu_sim_cycle);

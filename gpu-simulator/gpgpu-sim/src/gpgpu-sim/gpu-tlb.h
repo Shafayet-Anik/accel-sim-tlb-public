@@ -312,6 +312,14 @@ class page_walk_queue {
   void enqueue(const page_walk_request &req);
   page_walk_request dequeue();  // Returns next request (FIFO order)
 
+  // Check if a walk for a given VPN is already queued
+  bool contains(new_addr_type vpn) const {
+    for (const auto &req : m_queue) {
+      if (req.vpn == vpn) return true;
+    }
+    return false;
+  }
+
   // Statistics
   unsigned long long get_enqueued_count() const { return m_enqueued_count; }
   unsigned long long get_dequeued_count() const { return m_dequeued_count; }
@@ -401,7 +409,14 @@ class page_walk_tracker {
 
   // Check if a page walk is pending for this VPN
   bool is_walk_pending(new_addr_type vpn) const {
-    return m_pending_walks.find(vpn) != m_pending_walks.end();
+    // Sequential mode: check pending_walks map
+    if (m_pending_walks.find(vpn) != m_pending_walks.end()) return true;
+    // Parallel mode: check walker slots and walk queue
+    for (const auto &slot : m_walker_slots) {
+      if (slot.active && slot.vpn == vpn) return true;
+    }
+    if (m_walk_queue != NULL && m_walk_queue->contains(vpn)) return true;
+    return false;
   }
 
   // Initiate a new page walk (single-level, legacy)

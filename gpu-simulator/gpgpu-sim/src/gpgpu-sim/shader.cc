@@ -504,6 +504,8 @@ shader_core_ctx::shader_core_ctx(class gpgpu_sim *gpu,
   m_last_inst_gpu_sim_cycle = 0;
   m_last_inst_gpu_tot_sim_cycle = 0;
 
+  m_last_store_ack_cycle.assign(config->max_warps_per_shader, 0);
+
   m_tlb_miss_window_count = 0;
   m_tlb_miss_window_start = 0;
   m_tlb_burst_score = 0.0f;
@@ -540,6 +542,7 @@ void shader_core_ctx::reinit(unsigned start_thread, unsigned end_thread,
        i < end_thread / m_config->warp_size; ++i) {
     m_warp[i]->reset();
     m_simt_stack[i]->reset();
+    m_last_store_ack_cycle[i] = 0;
   }
 }
 
@@ -1329,6 +1332,11 @@ void shader_core_ctx::fetch() {
           } else {
             m_last_warp_fetched = warp_id;
             assert(status == RESERVATION_FAIL);
+            if (!(m_gpu->gpu_sim_cycle % 100000)) {
+              printf("L1I_RESFAIL sid=%u wid=%u cycle=%llu\n",
+                     m_sid, warp_id, (unsigned long long)m_gpu->gpu_sim_cycle);
+              fflush(stdout);
+            }
             delete mf;
           }
           break;
@@ -2591,8 +2599,13 @@ void ldst_unit::L1_latency_queue_cycle() {
         } else {
           // TLB miss, pending, or resource failure: stall this request and
           // retry in-place next cycle.
+          // IMPORTANT: do NOT 'continue' here — the propagation loop below
+          // must still run so that entries at stages 1-19 can shift toward
+          // stage 0.  Without this, stage 19 stays permanently occupied
+          // during a long TLB walk (e.g. 2MB page → 764-cycle walk), causing
+          // every subsequent insertion to see BK_CONF and stall forever.
           record_tlb_stall(tlb_status);
-          continue;
+          tlb_ready_for_l1d = false;
         }
       }
 
@@ -2600,9 +2613,13 @@ void ldst_unit::L1_latency_queue_cycle() {
         // Match non-latency L1D path: only attempt cache access when data port
         // bandwidth is available. Accessing without this gate can induce
         // persistent RESERVATION_FAIL retries on latency-queue head entries.
+        // Also do NOT 'continue' on port-busy — fall through to propagation.
         if (!m_L1D->data_port_free()) {
-          continue;
+          tlb_ready_for_l1d = false;  // skip L1D access this cycle
         }
+      }
+
+      if (tlb_ready_for_l1d) {
 
         std::list<cache_event> events;
         enum cache_request_status status =
@@ -3428,6 +3445,15 @@ void ldst_unit::cycle() {
 
   if (!m_response_fifo.empty()) {
     mem_fetch *mf = m_response_fifo.front();
+    if (!(m_core->get_gpu()->gpu_sim_cycle % 100000)) {
+      mem_fetch *front = m_response_fifo.front();
+      printf("LDST_DIAG sid=%u fifo_size=%zu front_is_write_ack=%d fill_port_free=%d next_global=%s\n",
+             m_core->get_sid(), m_response_fifo.size(),
+             front->get_type()==WRITE_ACK ? 1:0,
+             m_L1D ? (int)m_L1D->fill_port_free() : -1,
+             m_next_global ? "OCCUPIED" : "NULL");
+      fflush(stdout);
+    }
     if (mf->get_access_type() == TEXTURE_ACC_R) {
       if (m_L1T->fill_port_free()) {
         m_L1T->fill(mf, m_core->get_gpu()->gpu_sim_cycle +
@@ -3499,6 +3525,31 @@ void ldst_unit::cycle() {
             m_L1D->fill(mf, m_core->get_gpu()->gpu_sim_cycle +
                                 m_core->get_gpu()->gpu_tot_sim_cycle);
             m_response_fifo.pop_front();
+          } else {
+            // FIX: Head-of-line blocking in ldst response fifo.
+            // A READ reply at the head that can't fill L1D (fill port busy)
+            // blocks all subsequent WRITE_ACKs.  WRITE_ACKs don't need the
+            // fill port — they just call store_ack() and delete.  Leaving them
+            // stuck keeps stores_outstanding > 0, which prevents
+            // hardware_done(), which prevents CTA exit, causing a false
+            // deadlock (observed with 2MB pages where a warm TLB produces a
+            // burst of simultaneous L2 replies that saturate the fill port).
+            //
+            // Fix: when the head READ is blocked, scan forward for any
+            // WRITE_ACK and drain it immediately.
+            for (auto it = std::next(m_response_fifo.begin());
+                 it != m_response_fifo.end(); ++it) {
+              mem_fetch *ack = *it;
+              if (ack->get_type() == WRITE_ACK ||
+                  ((m_config->gpgpu_perfect_mem ||
+                    m_memory_config->SST_mode) &&
+                   ack->get_is_write())) {
+                m_core->store_ack(ack);
+                m_response_fifo.erase(it);
+                delete ack;
+                break;  // one WRITE_ACK per cycle to bound scan cost
+              }
+            }
           }
         }
       }
@@ -4545,10 +4596,42 @@ void shader_core_config::set_pipeline_latency() {
   max_tensor_core_latency = tensor_latency;
 }
 
+// Detects warps whose trace is exhausted and pipeline is drained but whose
+// WRITE_ACKs have been permanently lost in a congested ICNT.  After
+// STORE_ACK_TIMEOUT cycles without progress, force-clears m_stores_outstanding
+// so maybe_finalize_exhausted_warp() can complete on the next fetch attempt.
+static const unsigned long long STORE_ACK_TIMEOUT = 100000ULL;
+
+void shader_core_ctx::recover_orphan_stores() {
+  unsigned long long now = m_gpu->gpu_sim_cycle;
+  for (unsigned i = 0; i < m_warp.size(); ++i) {
+    shd_warp_t *w = m_warp[i];
+    if (w->done_exit()) continue;
+    if (w->stores_outstanding() == 0) continue;
+    if (w->num_inst_in_pipeline() != 0) continue;
+    if (!w->ibuffer_empty()) continue;
+    if (m_last_store_ack_cycle[i] == 0) continue;
+    if ((now - m_last_store_ack_cycle[i]) < STORE_ACK_TIMEOUT) continue;
+
+    printf("STORE_ACK_ORPHAN sid=%u wid=%u cycle=%llu stores=%u "
+           "stuck_for=%llu — force-draining\n",
+           m_sid, i, (unsigned long long)now,
+           w->stores_outstanding(),
+           now - m_last_store_ack_cycle[i]);
+    fflush(stdout);
+
+    while (w->stores_outstanding() > 0)
+      w->dec_store_req();
+    m_last_store_ack_cycle[i] = 0;
+  }
+}
+
 void shader_core_ctx::cycle() {
   if (!isactive() && get_not_completed() == 0) return;
 
   m_stats->shader_cycles[m_sid]++;
+  if (m_gpu->gpu_sim_cycle % 1000 == 0)
+    recover_orphan_stores();
   writeback();
   execute();
   read_operands();
@@ -4921,6 +5004,12 @@ void shader_core_ctx::accept_ldst_unit_response(mem_fetch *mf) {
   m_ldst_unit->fill(mf);
 }
 
+void shader_core_ctx::inc_store_req(unsigned warp_id) {
+  if (m_warp[warp_id]->stores_outstanding() == 0)
+    m_last_store_ack_cycle[warp_id] = m_gpu->gpu_sim_cycle;
+  m_warp[warp_id]->inc_store_req();
+}
+
 void shader_core_ctx::store_ack(class mem_fetch *mf) {
   assert(mf->get_type() == WRITE_ACK ||
          ((m_config->gpgpu_perfect_mem || m_memory_config->SST_mode) &&
@@ -4928,6 +5017,7 @@ void shader_core_ctx::store_ack(class mem_fetch *mf) {
   unsigned warp_id = mf->get_wid();
   if (m_warp[warp_id]->stores_outstanding() == 0) return;
   m_warp[warp_id]->dec_store_req();
+  m_last_store_ack_cycle[warp_id] = m_gpu->gpu_sim_cycle;
 }
 
 void shader_core_ctx::print_cache_stats(FILE *fp, unsigned &dl1_accesses,
@@ -5693,23 +5783,63 @@ void sst_simt_core_cluster::icnt_inject_request_packet_to_SST(
 }
 
 void simt_core_cluster::icnt_cycle() {
+  // FIX: Avoid head-of-line blocking between instruction and data responses.
+  //
+  // The original code only checked m_response_fifo.front() each cycle.  If a
+  // DATA reply sat at the head with ldst_unit_response_buffer_full()==true,
+  // any INSTRUCTION reply queued behind it was permanently blocked.  Warps
+  // waiting for their icache fill would show ibuffer_empty/imiss=0 and never
+  // make progress — causing a false deadlock.  This is reproducible with 2MB
+  // pages: a warm TLB allows all 46 SMs to blast simultaneous L2 requests;
+  // the burst of replies overflows the ldst response fifo, and a blocked DATA
+  // reply at the fifo head locks out INSTRUCTION replies indefinitely.
+  //
+  // Fix: process DATA responses from the front as before (preserving ordering
+  // for correctness), but also independently drain any INSTRUCTION responses
+  // found anywhere in the fifo — since fetch_unit_response_buffer_full()
+  // always returns false, INST replies are always immediately deliverable.
   if (!m_response_fifo.empty()) {
     mem_fetch *mf = m_response_fifo.front();
     unsigned cid = m_config->sid_to_cid(mf->get_sid());
     if (mf->get_access_type() == INST_ACC_R) {
-      // instruction fetch response
+      // Instruction fetch response at head — always deliverable.
       if (!m_core[cid]->fetch_unit_response_buffer_full()) {
         m_response_fifo.pop_front();
         m_core[cid]->accept_fetch_response(mf);
       }
     } else {
-      // data response
+      // Data response at head.
       if (!m_core[cid]->ldst_unit_response_buffer_full()) {
         m_response_fifo.pop_front();
         m_memory_stats->memlatstat_read_done(mf);
         m_core[cid]->accept_ldst_unit_response(mf);
+      } else {
+        // Data head is blocked.  Scan forward for instruction replies that
+        // can bypass the stalled data packet.  fetch_unit_response_buffer_full
+        // always returns false so any INST reply found is immediately taken.
+        for (auto it = std::next(m_response_fifo.begin());
+             it != m_response_fifo.end(); ++it) {
+          mem_fetch *imf = *it;
+          if (imf->get_access_type() == INST_ACC_R) {
+            unsigned icid = m_config->sid_to_cid(imf->get_sid());
+            if (!m_core[icid]->fetch_unit_response_buffer_full()) {
+              m_response_fifo.erase(it);
+              m_core[icid]->accept_fetch_response(imf);
+            }
+            break;  // one INST reply per cycle to bound scan cost
+          }
+        }
       }
     }
+  }
+  if (!(m_gpu->gpu_sim_cycle % 100000) && !m_response_fifo.empty()) {
+    printf("ICNT_DIAG cluster=%u fifo_size=%zu front_type=%s front_deliverable=%d\n",
+           m_cluster_id, m_response_fifo.size(),
+           m_response_fifo.front()->get_access_type()==INST_ACC_R ? "INST" : "DATA",
+           m_response_fifo.front()->get_access_type()==INST_ACC_R ?
+             !m_core[m_config->sid_to_cid(m_response_fifo.front()->get_sid())]->fetch_unit_response_buffer_full() :
+             !m_core[m_config->sid_to_cid(m_response_fifo.front()->get_sid())]->ldst_unit_response_buffer_full());
+    fflush(stdout);
   }
   if (m_response_fifo.size() < m_config->n_simt_ejection_buffer_size) {
     mem_fetch *mf = (mem_fetch *)::icnt_pop(m_cluster_id);
