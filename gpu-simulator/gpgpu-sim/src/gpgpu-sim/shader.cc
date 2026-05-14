@@ -3445,15 +3445,6 @@ void ldst_unit::cycle() {
 
   if (!m_response_fifo.empty()) {
     mem_fetch *mf = m_response_fifo.front();
-    if (!(m_core->get_gpu()->gpu_sim_cycle % 100000)) {
-      mem_fetch *front = m_response_fifo.front();
-      printf("LDST_DIAG sid=%u fifo_size=%zu front_is_write_ack=%d fill_port_free=%d next_global=%s\n",
-             m_core->get_sid(), m_response_fifo.size(),
-             front->get_type()==WRITE_ACK ? 1:0,
-             m_L1D ? (int)m_L1D->fill_port_free() : -1,
-             m_next_global ? "OCCUPIED" : "NULL");
-      fflush(stdout);
-    }
     if (mf->get_access_type() == TEXTURE_ACC_R) {
       if (m_L1T->fill_port_free()) {
         m_L1T->fill(mf, m_core->get_gpu()->gpu_sim_cycle +
@@ -5831,15 +5822,6 @@ void simt_core_cluster::icnt_cycle() {
         }
       }
     }
-  }
-  if (!(m_gpu->gpu_sim_cycle % 100000) && !m_response_fifo.empty()) {
-    printf("ICNT_DIAG cluster=%u fifo_size=%zu front_type=%s front_deliverable=%d\n",
-           m_cluster_id, m_response_fifo.size(),
-           m_response_fifo.front()->get_access_type()==INST_ACC_R ? "INST" : "DATA",
-           m_response_fifo.front()->get_access_type()==INST_ACC_R ?
-             !m_core[m_config->sid_to_cid(m_response_fifo.front()->get_sid())]->fetch_unit_response_buffer_full() :
-             !m_core[m_config->sid_to_cid(m_response_fifo.front()->get_sid())]->ldst_unit_response_buffer_full());
-    fflush(stdout);
   }
   if (m_response_fifo.size() < m_config->n_simt_ejection_buffer_size) {
     mem_fetch *mf = (mem_fetch *)::icnt_pop(m_cluster_id);
