@@ -1443,6 +1443,7 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_latpc_total_fill_vpns = 0;
   m_latpc_demand_fills = 0;
   m_latpc_prefetch_fills = 0;
+  m_latpc_compressed_orphan_clears = 0;
   m_enable_dead_entry_stats = true;
   m_dead_entry_miss_count = 0;
   m_dead_entry_delta_sum = 0;
@@ -1620,7 +1621,10 @@ void tlb_tag_array::set_latpc_config(const latpc_config &latpc_cfg) {
   m_latpc_config = latpc_cfg;
   m_latpc_model.configure(latpc_cfg);
   if (m_mshrs) {
-    m_mshrs->set_latpc_compression(latpc_cfg.latc_enabled());
+    // LATPC paper Fig. 10 applies LATC only to L1 TLB MSHRs. The L2 TLB
+    // still receives regularity metadata for LATP/PTW multi-fill, but its
+    // MSHR table remains a baseline VPN-keyed table.
+    m_mshrs->set_latpc_compression(latpc_cfg.latc_enabled() && m_is_l1_tlb);
   }
 }
 
@@ -1911,11 +1915,12 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // (multi-fill PTW) is enabled. Gate the two downstream uses separately.
     latpc_regularity_info reg_info;
     tlb_mshr_table::request_key req_key;
+    const bool latc_enabled_here = m_latpc_config.latc_enabled() && m_is_l1_tlb;
     if (m_latpc_config.regularity_detector_enabled() && mf != NULL) {
       reg_info = m_latpc_regularity_detector.classify(
           mf->get_inst(), mf->get_access_warp_mask(), vpn,
           m_config.get_page_offset_bits());
-      if (m_latpc_config.latc_enabled() && reg_info.valid &&
+      if (latc_enabled_here && reg_info.valid &&
           reg_info.compressible && reg_info.stride != 0 &&
           reg_info.index < 32) {
         req_key.use_compression = true;
@@ -2116,12 +2121,13 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
   if (m_mshrs) {
     latpc_regularity_info reg_info;
     tlb_mshr_table::request_key req_key;
+    const bool latc_enabled_here = m_latpc_config.latc_enabled() && m_is_l1_tlb;
     if (m_latpc_config.regularity_detector_enabled() && mf != NULL) {
       reg_info =
           m_latpc_regularity_detector.classify(
               mf->get_inst(), mf->get_access_warp_mask(), vpn,
               m_config.get_page_offset_bits());
-      if (m_latpc_config.latc_enabled() && reg_info.valid &&
+      if (latc_enabled_here && reg_info.valid &&
           reg_info.compressible && reg_info.stride != 0 &&
           reg_info.index < 32) {
         req_key.use_compression = true;
@@ -2773,6 +2779,46 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     }
   }
 
+  // Compressed-MSHR (LATC) orphan recovery — safety net.
+  //
+  // After the per-index Erase refactor (paper §5.3 Algorithm 1), each PTW
+  // response routes back to its compressed entry via the participating VPN
+  // map and clears just one Valid Mask bit. True orphans (L2 dropped a
+  // response or never received one) should be rare; this sweep catches
+  // them and unsticks the entry so LDST can re-issue. LATC is intentionally
+  // L1-only; L2 MSHRs remain baseline as described in the LATPC paper.
+  if (m_mshrs && m_latpc_config.latc_enabled() && m_is_l1_tlb) {
+    std::vector<new_addr_type> orphan_candidates =
+        m_mshrs->get_pending_compressed_walk_vpns();
+    for (new_addr_type walk_vpn : orphan_candidates) {
+      const new_addr_type vaddr =
+          walk_vpn << m_config.get_page_offset_bits();
+      bool is_orphan = false;
+      if (m_l2_tlb != NULL) {
+        // L1 TLB path: defer to L2 backend state.
+        const enum tlb_request_status l2_probe = m_l2_tlb->probe(vaddr);
+        if (l2_probe == TLB_HIT) {
+          const new_addr_type ppn = m_l2_tlb->get_ppn(walk_vpn);
+          fill_from_l2(walk_vpn, ppn, current_cycle);
+          m_l2_hit_count++;
+          m_mshrs->mark_ready(walk_vpn);
+        } else {
+          const bool l2_has_walk =
+              m_l2_tlb->m_page_walk_tracker.is_walk_pending(walk_vpn);
+          const bool l2_has_mshr = (m_l2_tlb->m_mshrs != NULL) &&
+                                    m_l2_tlb->m_mshrs->probe(walk_vpn);
+          if (!l2_has_walk && !l2_has_mshr) {
+            is_orphan = true;
+          }
+        }
+      }
+      if (is_orphan) {
+        m_mshrs->force_clear_compressed_walk_vpn(walk_vpn);
+        m_latpc_compressed_orphan_clears++;
+      }
+    }
+  }
+
   // Process ready MSHR entries (release completed requests)
   if (m_mshrs) {
     while (m_mshrs->access_ready()) {
@@ -3268,10 +3314,11 @@ void tlb_tag_array::print(FILE *fp) const {
       m_latpc_demand_fills > 0 ||
       m_latpc_prefetch_fills > 0;
   if (show_latpc_stats) {
+    const bool latc_enabled_here = m_latpc_config.latc_enabled() && m_is_l1_tlb;
     fprintf(fp, "\n--- LATPC Statistics ---\n");
     fprintf(fp, "LATPC Mode:                  %s\n", m_latpc_config.mode_name());
     fprintf(fp, "LATC Enabled:                %u\n",
-            m_latpc_config.latc_enabled() ? 1u : 0u);
+            latc_enabled_here ? 1u : 0u);
     fprintf(fp, "LATP Enabled:                %u\n",
             m_latpc_config.latp_enabled() ? 1u : 0u);
     fprintf(fp, "LATPC Compressed Groups:     %llu\n",
@@ -3284,6 +3331,8 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "LATPC Demand Fills:          %llu\n", m_latpc_demand_fills);
     fprintf(fp, "LATPC Prefetch Fills:        %llu\n", m_latpc_prefetch_fills);
     fprintf(fp, "LATPC Total Filled VPNs:     %llu\n", m_latpc_total_fill_vpns);
+    fprintf(fp, "LATPC Compressed Orphan Clears: %llu\n",
+            m_latpc_compressed_orphan_clears);
 
     if (m_latpc_completed_walks > 0) {
       const double avg_fill_vpns =
@@ -3697,7 +3746,114 @@ unsigned mshr_index_to_bit(unsigned index) {
   return (1u << index);
 }
 
+bool latc_mshr_debug_verbose() {
+  const char *env = std::getenv("LATPC_MSHR_DEBUG");
+  return env != NULL && strcmp(env, "0") != 0 && strcmp(env, "false") != 0 &&
+         strcmp(env, "FALSE") != 0 && strcmp(env, "off") != 0 &&
+         strcmp(env, "OFF") != 0;
+}
+
+unsigned long long latc_mshr_debug_limit() {
+  const char *env = std::getenv("LATPC_MSHR_DEBUG_LIMIT");
+  if (env == NULL || *env == '\0') return 20000;
+  return strtoull(env, NULL, 0);
+}
+
+bool latc_mshr_debug_allowed() {
+  static unsigned long long emitted = 0;
+  const unsigned long long limit = latc_mshr_debug_limit();
+  if (limit != 0 && emitted >= limit) return false;
+  emitted++;
+  return true;
+}
+
 }  // namespace
+
+tlb_mshr_table::mshr_entry::request_debug_info
+tlb_mshr_table::make_request_debug_info(mem_fetch *mf) {
+  mshr_entry::request_debug_info info;
+  info.mf_ptr = mf;
+  if (mf != NULL) {
+    info.uid = mf->get_request_uid();
+    info.sid = mf->get_sid();
+    info.wid = mf->get_wid();
+    info.pc = mf->get_pc();
+    info.addr = mf->get_addr();
+    info.tlb_req_cycle = mf->get_tlb_request_cycle();
+  }
+  return info;
+}
+
+void tlb_mshr_table::log_compressed_event(
+    const char *event, new_addr_type vpn, const compressed_tag &tag,
+    const mshr_entry &entry, const mshr_entry::request_debug_info *req,
+    bool force) const {
+  if (!m_latpc_compression_enabled) return;
+  if (!force && !latc_mshr_debug_verbose()) return;
+  if (!latc_mshr_debug_allowed()) return;
+
+  fprintf(stderr,
+          "LATC_MSHR_%s vpn=0x%llx base=0x%llx stride=%d mask=0x%x "
+          "merged=%lu dbg_merged=%lu entries=%lu compressed_entries=%lu "
+          "ready_q=%lu",
+          event, (unsigned long long)vpn, (unsigned long long)tag.base_vpn,
+          tag.stride, entry.m_valid_mask,
+          (unsigned long)entry.m_list.size(),
+          (unsigned long)entry.m_debug_list.size(),
+          (unsigned long)(m_data.size() + m_compressed_data.size()),
+          (unsigned long)m_compressed_data.size(),
+          (unsigned long)m_ready_mfs.size());
+
+  if (req != NULL) {
+    fprintf(stderr,
+            " req={ptr=%p uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx "
+            "tlb_req_cycle=%llu}",
+            (void *)req->mf_ptr, req->uid, req->sid, req->wid,
+            (unsigned long long)req->pc, (unsigned long long)req->addr,
+            req->tlb_req_cycle);
+  }
+
+  unsigned sample = 0;
+  for (std::list<mshr_entry::request_debug_info>::const_iterator it =
+           entry.m_debug_list.begin();
+       it != entry.m_debug_list.end() && sample < 4; ++it, ++sample) {
+    fprintf(stderr,
+            " dbg%u={ptr=%p uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx "
+            "tlb_req_cycle=%llu}",
+            sample, (void *)it->mf_ptr, it->uid, it->sid, it->wid,
+            (unsigned long long)it->pc, (unsigned long long)it->addr,
+            it->tlb_req_cycle);
+  }
+  fprintf(stderr, "\n");
+}
+
+void tlb_mshr_table::log_compressed_lookup_miss(const char *event,
+                                                new_addr_type vpn) const {
+  if (!m_latpc_compression_enabled) return;
+  if (m_compressed_data.empty() && m_walk_vpn_to_compressed_tag.empty()) return;
+  if (!latc_mshr_debug_allowed()) return;
+
+  fprintf(stderr,
+          "LATC_MSHR_%s vpn=0x%llx entries=%lu compressed_entries=%lu "
+          "walk_map=%lu ready_q=%lu",
+          event, (unsigned long long)vpn,
+          (unsigned long)(m_data.size() + m_compressed_data.size()),
+          (unsigned long)m_compressed_data.size(),
+          (unsigned long)m_walk_vpn_to_compressed_tag.size(),
+          (unsigned long)m_ready_mfs.size());
+  unsigned sample = 0;
+  for (compressed_table::const_iterator it = m_compressed_data.begin();
+       it != m_compressed_data.end() && sample < 4; ++it, ++sample) {
+    const mshr_entry &entry = it->second;
+    fprintf(stderr,
+            " sample%u={base=0x%llx stride=%d mask=0x%x merged=%lu "
+            "dbg_merged=%lu}",
+            sample, (unsigned long long)it->first.base_vpn, it->first.stride,
+            entry.m_valid_mask, (unsigned long)entry.m_list.size(),
+            (unsigned long)entry.m_debug_list.size());
+  }
+  fprintf(stderr, "\n");
+}
 
 tlb_mshr_table::tlb_mshr_table(unsigned num_entries, unsigned max_merged)
     : m_num_entries(num_entries),
@@ -3710,7 +3866,23 @@ tlb_mshr_table::~tlb_mshr_table() {
   m_data.clear();
   m_compressed_data.clear();
   m_walk_vpn_to_compressed_tag.clear();
-  m_current_response.clear();
+  m_ready_mfs.clear();
+}
+
+// Compute index i such that base_vpn + stride*i == vpn (paper Alg.1 line 4/16
+// tag comparison: (Stride*Index + E.BaseVPN) = VPN). Returns -1 if vpn cannot
+// be expressed as a valid index of this group.
+int tlb_mshr_table::compute_index(new_addr_type vpn,
+                                  new_addr_type base_vpn, int stride) {
+  if (stride == 0) {
+    return (vpn == base_vpn) ? 0 : -1;
+  }
+  long long delta =
+      (long long)vpn - (long long)base_vpn;
+  if (delta % (long long)stride != 0) return -1;
+  long long idx = delta / (long long)stride;
+  if (idx < 0 || idx >= 32) return -1;
+  return (int)idx;
 }
 
 bool tlb_mshr_table::probe(new_addr_type vpn) const {
@@ -3739,9 +3911,10 @@ bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf,
     if (iter == m_compressed_data.end()) return false;
 
     const mshr_entry &entry = iter->second;
-    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+    for (std::list<std::pair<mem_fetch *, unsigned> >::const_iterator it =
+             entry.m_list.begin();
          it != entry.m_list.end(); ++it) {
-      if (*it == mf) return true;
+      if (it->first == mf) return true;
     }
     return false;
   }
@@ -3750,27 +3923,30 @@ bool tlb_mshr_table::has_request(new_addr_type vpn, mem_fetch *mf,
   if (iter == m_data.end()) return false;
 
   const mshr_entry &entry = iter->second;
-  for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
+  for (std::list<std::pair<mem_fetch *, unsigned> >::const_iterator it =
+           entry.m_list.begin();
        it != entry.m_list.end(); ++it) {
-    if (*it == mf) return true;
+    if (it->first == mf) return true;
   }
   return false;
 }
 
 bool tlb_mshr_table::has_any_request(mem_fetch *mf) const {
   for (table::const_iterator it = m_data.begin(); it != m_data.end(); ++it) {
-    const std::list<mem_fetch *> &lst = it->second.m_list;
-    for (std::list<mem_fetch *>::const_iterator jt = lst.begin();
+    const std::list<std::pair<mem_fetch *, unsigned> > &lst = it->second.m_list;
+    for (std::list<std::pair<mem_fetch *, unsigned> >::const_iterator jt =
+             lst.begin();
          jt != lst.end(); ++jt) {
-      if (*jt == mf) return true;
+      if (jt->first == mf) return true;
     }
   }
   for (compressed_table::const_iterator it = m_compressed_data.begin();
        it != m_compressed_data.end(); ++it) {
-    const std::list<mem_fetch *> &lst = it->second.m_list;
-    for (std::list<mem_fetch *>::const_iterator jt = lst.begin();
+    const std::list<std::pair<mem_fetch *, unsigned> > &lst = it->second.m_list;
+    for (std::list<std::pair<mem_fetch *, unsigned> >::const_iterator jt =
+             lst.begin();
          jt != lst.end(); ++jt) {
-      if (*jt == mf) return true;
+      if (jt->first == mf) return true;
     }
   }
   return false;
@@ -3813,23 +3989,35 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
     if (iter != m_compressed_data.end()) {
       mshr_entry &entry = iter->second;
       assert(entry.m_list.size() < kLatpcCompressedMaxMerge);
-      entry.m_list.push_back(mf);
-      entry.m_valid_mask |= key.valid_mask;
+      const mshr_entry::request_debug_info debug_info =
+          make_request_debug_info(mf);
+      entry.m_list.push_back(std::make_pair(mf, key.index));
+      entry.m_debug_list.push_back(debug_info);
+      // Paper Algorithm 1 line 7: set only THIS request's bit. Predicted
+      // siblings get their bits when their own Inserts arrive.
       entry.m_valid_mask |= mshr_index_to_bit(key.index);
+      // Paper-faithful: register every participating VPN so a PTW
+      // completion for ANY index of this entry routes back to it.
+      m_walk_vpn_to_compressed_tag[vpn] = tag;
+      log_compressed_event("MERGE", vpn, tag, entry, &debug_info, false);
       return;
     }
 
     assert((m_data.size() + m_compressed_data.size()) < m_num_entries);
     mshr_entry new_entry;
-    new_entry.m_list.push_back(mf);
-    new_entry.m_ready = false;
+    const mshr_entry::request_debug_info debug_info =
+        make_request_debug_info(mf);
+    new_entry.m_list.push_back(std::make_pair(mf, key.index));
+    new_entry.m_debug_list.push_back(debug_info);
     new_entry.m_is_compressed = true;
-    new_entry.m_walk_vpn = vpn;
     new_entry.m_base_vpn = key.base_vpn;
     new_entry.m_stride = key.stride;
-    new_entry.m_valid_mask = key.valid_mask | mshr_index_to_bit(key.index);
+    // Paper Algorithm 1 line 11: only the current request's bit at alloc.
+    new_entry.m_valid_mask = mshr_index_to_bit(key.index);
     m_compressed_data[tag] = new_entry;
     m_walk_vpn_to_compressed_tag[vpn] = tag;
+    log_compressed_event("ALLOC", vpn, tag, m_compressed_data[tag],
+                         &debug_info, false);
     return;
   }
 
@@ -3837,14 +4025,14 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
   if (iter != m_data.end()) {
     mshr_entry &entry = iter->second;
     assert(entry.m_list.size() < m_max_merged);
-    entry.m_list.push_back(mf);
+    entry.m_debug_list.push_back(make_request_debug_info(mf));
+    entry.m_list.push_back(std::make_pair(mf, 0u));
   } else {
     assert((m_data.size() + m_compressed_data.size()) < m_num_entries);
     mshr_entry new_entry;
-    new_entry.m_list.push_back(mf);
-    new_entry.m_ready = false;
+    new_entry.m_debug_list.push_back(make_request_debug_info(mf));
+    new_entry.m_list.push_back(std::make_pair(mf, 0u));
     new_entry.m_is_compressed = false;
-    new_entry.m_walk_vpn = vpn;
     new_entry.m_base_vpn = vpn;
     new_entry.m_stride = 0;
     new_entry.m_valid_mask = 0x1u;
@@ -3863,27 +4051,43 @@ void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf,
 
     mshr_entry &entry = iter->second;
     bool removed = false;
-    for (std::list<mem_fetch *>::iterator it = entry.m_list.begin();
+    unsigned removed_index = 0;
+    std::list<mshr_entry::request_debug_info>::iterator dbg_it =
+        entry.m_debug_list.begin();
+    for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+             entry.m_list.begin();
          it != entry.m_list.end(); ++it) {
-      if (*it == mf) {
+      if (it->first == mf) {
+        removed_index = it->second;
         entry.m_list.erase(it);
+        if (dbg_it != entry.m_debug_list.end()) {
+          entry.m_debug_list.erase(dbg_it);
+        }
         removed = true;
         break;
       }
+      if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
     }
     assert(removed);
 
-    if (entry.m_list.empty()) {
-      if (entry.m_ready) {
-        for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
-             qit != m_current_response.end(); ++qit) {
-          if (*qit == entry.m_walk_vpn) {
-            m_current_response.erase(qit);
-            break;
-          }
-        }
+    // If no other mf is still subscribed at the removed index, clear that
+    // bit of Valid Mask and drop the participating VPN from the map.
+    bool any_left_at_index = false;
+    for (std::list<std::pair<mem_fetch *, unsigned> >::const_iterator it =
+             entry.m_list.begin();
+         it != entry.m_list.end(); ++it) {
+      if (it->second == removed_index) {
+        any_left_at_index = true;
+        break;
       }
-      m_walk_vpn_to_compressed_tag.erase(entry.m_walk_vpn);
+    }
+    if (!any_left_at_index) {
+      entry.m_valid_mask &= ~mshr_index_to_bit(removed_index);
+      m_walk_vpn_to_compressed_tag.erase(vpn);
+    }
+
+    if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
+      log_compressed_event("REMOVE_EMPTY", vpn, tag, entry, NULL, false);
       m_compressed_data.erase(iter);
     }
     return;
@@ -3894,30 +4098,33 @@ void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf,
 
   mshr_entry &entry = iter->second;
   bool removed = false;
-  for (std::list<mem_fetch *>::iterator it = entry.m_list.begin();
+  std::list<mshr_entry::request_debug_info>::iterator dbg_it =
+      entry.m_debug_list.begin();
+  for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+           entry.m_list.begin();
        it != entry.m_list.end(); ++it) {
-    if (*it == mf) {
+    if (it->first == mf) {
       entry.m_list.erase(it);
+      if (dbg_it != entry.m_debug_list.end()) {
+        entry.m_debug_list.erase(dbg_it);
+      }
       removed = true;
       break;
     }
+    if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
   }
   assert(removed);
 
   if (entry.m_list.empty()) {
-    if (entry.m_ready) {
-      for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
-           qit != m_current_response.end(); ++qit) {
-        if (*qit == vpn) {
-          m_current_response.erase(qit);
-          break;
-        }
-      }
-    }
     m_data.erase(iter);
   }
 }
 
+// Paper Algorithm 1 Erase, with the distinction that clear_entry's caller
+// (TLB hit during retry) already owns the mf and does NOT need a replay
+// signal: this path retires matching subscribers silently rather than
+// pushing them onto m_ready_mfs. The bit and entry-lifetime semantics are
+// otherwise identical to mark_ready.
 void tlb_mshr_table::clear_entry(new_addr_type vpn, const request_key &key) {
   if (mshr_use_compression(m_latpc_compression_enabled, key)) {
     compressed_tag tag;
@@ -3927,73 +4134,172 @@ void tlb_mshr_table::clear_entry(new_addr_type vpn, const request_key &key) {
     if (iter == m_compressed_data.end()) return;
 
     mshr_entry &entry = iter->second;
-    if (entry.m_ready) {
-      for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
-           qit != m_current_response.end(); ++qit) {
-        if (*qit == entry.m_walk_vpn) {
-          m_current_response.erase(qit);
-          break;
-        }
+    const int index = compute_index(vpn, entry.m_base_vpn, entry.m_stride);
+    if (index < 0 ||
+        (entry.m_valid_mask & mshr_index_to_bit((unsigned)index)) == 0) {
+      log_compressed_event("CLEAR_ENTRY_NO_INDEX", vpn, tag, entry, NULL,
+                           true);
+      return;
+    }
+
+    // Drop the bit and retire mfs subscribed at that index silently.
+    entry.m_valid_mask &= ~mshr_index_to_bit((unsigned)index);
+    std::list<mshr_entry::request_debug_info>::iterator dbg_it =
+        entry.m_debug_list.begin();
+    for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+             entry.m_list.begin();
+         it != entry.m_list.end(); ) {
+      if (it->second == (unsigned)index) {
+        it = entry.m_list.erase(it);
+        if (dbg_it != entry.m_debug_list.end())
+          dbg_it = entry.m_debug_list.erase(dbg_it);
+      } else {
+        ++it;
+        if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
       }
     }
-    m_walk_vpn_to_compressed_tag.erase(entry.m_walk_vpn);
-    m_compressed_data.erase(iter);
+    m_walk_vpn_to_compressed_tag.erase(vpn);
+    log_compressed_event("CLEAR_ENTRY", vpn, tag, entry, NULL, true);
+
+    if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
+      m_compressed_data.erase(iter);
+    }
     return;
   }
 
   table::iterator iter = m_data.find(vpn);
   if (iter == m_data.end()) return;
-
-  if (iter->second.m_ready) {
-    for (std::list<new_addr_type>::iterator qit = m_current_response.begin();
-         qit != m_current_response.end(); ++qit) {
-      if (*qit == vpn) {
-        m_current_response.erase(qit);
-        break;
-      }
-    }
-  }
   m_data.erase(iter);
 }
 
+// Paper §5.3 / Algorithm 1 Erase: on PTW completion for `vpn`, locate the
+// owning entry, resolve which index it corresponds to, clear Valid[Index],
+// and move all mfs at that index from m_list onto m_ready_mfs (so the
+// caller's drain loop wakes them up). The entry itself stays alive while
+// other indices still have outstanding PTW work — it is freed only when
+// m_valid_mask becomes 0 and m_list is empty.
 void tlb_mshr_table::mark_ready(new_addr_type vpn) {
   table::iterator base_iter = m_data.find(vpn);
   if (base_iter != m_data.end()) {
     mshr_entry &entry = base_iter->second;
-    if (!entry.m_ready) {
-      entry.m_ready = true;
-      m_current_response.push_back(vpn);
+    // Move subscribers to ready queue and free the (baseline) entry.
+    for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+             entry.m_list.begin();
+         it != entry.m_list.end(); ++it) {
+      m_ready_mfs.push_back(it->first);
     }
+    entry.m_list.clear();
+    entry.m_debug_list.clear();
+    entry.m_valid_mask = 0;
+    m_data.erase(base_iter);
     return;
   }
 
   std::map<new_addr_type, compressed_tag>::iterator walk_it =
       m_walk_vpn_to_compressed_tag.find(vpn);
   if (walk_it == m_walk_vpn_to_compressed_tag.end()) {
+    log_compressed_lookup_miss("MARK_READY_MISS", vpn);
     return;
   }
 
-  compressed_table::iterator comp_iter = m_compressed_data.find(walk_it->second);
+  compressed_table::iterator comp_iter =
+      m_compressed_data.find(walk_it->second);
   if (comp_iter == m_compressed_data.end()) {
+    log_compressed_lookup_miss("MARK_READY_STALE_WALK_MAP", vpn);
     m_walk_vpn_to_compressed_tag.erase(walk_it);
     return;
   }
 
   mshr_entry &entry = comp_iter->second;
-  if (!entry.m_ready) {
-    entry.m_ready = true;
-    m_current_response.push_back(entry.m_walk_vpn);
+  const int index = compute_index(vpn, entry.m_base_vpn, entry.m_stride);
+  if (index < 0 ||
+      (entry.m_valid_mask & mshr_index_to_bit((unsigned)index)) == 0) {
+    log_compressed_event("MARK_READY_DUP", vpn, walk_it->second, entry, NULL,
+                         true);
+    // Index already cleared — keep the map entry consistent.
+    m_walk_vpn_to_compressed_tag.erase(walk_it);
+    return;
+  }
+
+  // Clear bit for this index (paper §5.3: "use the index value to reset the
+  // corresponding bit of Valid Mask").
+  entry.m_valid_mask &= ~mshr_index_to_bit((unsigned)index);
+
+  // Move all mfs at this index from m_list onto m_ready_mfs.
+  std::list<mshr_entry::request_debug_info>::iterator dbg_it =
+      entry.m_debug_list.begin();
+  for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+           entry.m_list.begin();
+       it != entry.m_list.end(); ) {
+    if (it->second == (unsigned)index) {
+      m_ready_mfs.push_back(it->first);
+      it = entry.m_list.erase(it);
+      if (dbg_it != entry.m_debug_list.end())
+        dbg_it = entry.m_debug_list.erase(dbg_it);
+    } else {
+      ++it;
+      if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
+    }
+  }
+
+  m_walk_vpn_to_compressed_tag.erase(walk_it);
+  log_compressed_event("MARK_READY", vpn, comp_iter->first, entry, NULL,
+                       false);
+
+  if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
+    m_compressed_data.erase(comp_iter);
   }
 }
 
 std::vector<new_addr_type> tlb_mshr_table::get_pending_vpns() const {
   std::vector<new_addr_type> result;
+  // Per-index Erase removes entries as soon as the last index is cleared, so
+  // every remaining baseline entry is by definition pending.
   for (const auto &kv : m_data) {
-    if (!kv.second.m_ready) {
-      result.push_back(kv.first);
-    }
+    result.push_back(kv.first);
   }
   return result;
+}
+
+std::vector<new_addr_type> tlb_mshr_table::get_pending_compressed_walk_vpns()
+    const {
+  std::vector<new_addr_type> result;
+  // Every participating VPN of a still-pending compressed entry is in the
+  // walk_vpn→tag map (entries are removed by Erase on completion).
+  for (const auto &kv : m_walk_vpn_to_compressed_tag) {
+    result.push_back(kv.first);
+  }
+  return result;
+}
+
+void tlb_mshr_table::force_clear_compressed_walk_vpn(
+    new_addr_type walk_vpn) {
+  std::map<new_addr_type, compressed_tag>::iterator walk_it =
+      m_walk_vpn_to_compressed_tag.find(walk_vpn);
+  if (walk_it == m_walk_vpn_to_compressed_tag.end()) return;
+
+  const compressed_tag tag = walk_it->second;
+  compressed_table::iterator comp_iter = m_compressed_data.find(tag);
+  if (comp_iter != m_compressed_data.end()) {
+    log_compressed_event("FORCE_CLEAR", walk_vpn, tag, comp_iter->second, NULL,
+                         true);
+    // Unregister every other participating VPN of this entry, so probe() and
+    // future completions stop pointing at a stale tag.
+    const mshr_entry &entry = comp_iter->second;
+    for (std::map<new_addr_type, compressed_tag>::iterator it =
+             m_walk_vpn_to_compressed_tag.begin();
+         it != m_walk_vpn_to_compressed_tag.end(); ) {
+      if (it->second.base_vpn == entry.m_base_vpn &&
+          it->second.stride == entry.m_stride) {
+        it = m_walk_vpn_to_compressed_tag.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    m_compressed_data.erase(comp_iter);
+    return;
+  }
+  m_walk_vpn_to_compressed_tag.erase(walk_it);
 }
 
 std::vector<new_addr_type> tlb_mshr_table::get_active_vpns() const {
@@ -4007,51 +4313,15 @@ std::vector<new_addr_type> tlb_mshr_table::get_active_vpns() const {
 mem_fetch *tlb_mshr_table::peek_request(new_addr_type vpn) const {
   table::const_iterator iter = m_data.find(vpn);
   if (iter == m_data.end() || iter->second.m_list.empty()) return NULL;
-  return iter->second.m_list.front();
+  return iter->second.m_list.front().first;
 }
 
+// Paper §5.3: subscriber wake-up is unchanged from baseline once mark_ready
+// has moved mfs to m_ready_mfs. next_access simply drains.
 mem_fetch *tlb_mshr_table::next_access() {
-  assert(!m_current_response.empty());
-
-  new_addr_type walk_vpn = m_current_response.front();
-
-  table::iterator base_iter = m_data.find(walk_vpn);
-  if (base_iter != m_data.end()) {
-    mshr_entry &entry = base_iter->second;
-    assert(entry.m_ready);
-    assert(!entry.m_list.empty());
-
-    mem_fetch *mf = entry.m_list.front();
-    entry.m_list.pop_front();
-
-    if (entry.m_list.empty()) {
-      m_data.erase(base_iter);
-      m_current_response.pop_front();
-    }
-
-    return mf;
-  }
-
-  std::map<new_addr_type, compressed_tag>::iterator walk_it =
-      m_walk_vpn_to_compressed_tag.find(walk_vpn);
-  assert(walk_it != m_walk_vpn_to_compressed_tag.end());
-
-  compressed_table::iterator comp_iter = m_compressed_data.find(walk_it->second);
-  assert(comp_iter != m_compressed_data.end());
-
-  mshr_entry &entry = comp_iter->second;
-  assert(entry.m_ready);
-  assert(!entry.m_list.empty());
-
-  mem_fetch *mf = entry.m_list.front();
-  entry.m_list.pop_front();
-
-  if (entry.m_list.empty()) {
-    m_walk_vpn_to_compressed_tag.erase(walk_it);
-    m_compressed_data.erase(comp_iter);
-    m_current_response.pop_front();
-  }
-
+  assert(!m_ready_mfs.empty());
+  mem_fetch *mf = m_ready_mfs.front();
+  m_ready_mfs.pop_front();
   return mf;
 }
 
@@ -4087,33 +4357,29 @@ void tlb_mshr_table::deadlock_debug_dump(FILE *fp,
   if (fp == NULL) return;
 
   fprintf(fp, "  Ready response queue depth: %lu\n",
-          (unsigned long)m_current_response.size());
+          (unsigned long)m_ready_mfs.size());
 
   unsigned dumped = 0;
   for (table::const_iterator iter = m_data.begin();
        iter != m_data.end() && dumped < max_entries; ++iter, ++dumped) {
     const mshr_entry &entry = iter->second;
     fprintf(fp,
-            "  MSHR[%u] vpn=0x%llx ready=%u merged=%lu walk_vpn=0x%llx",
-            dumped, (unsigned long long)iter->first, entry.m_ready ? 1 : 0,
-            (unsigned long)entry.m_list.size(),
-            (unsigned long long)entry.m_walk_vpn);
+            "  MSHR[%u] vpn=0x%llx mask=0x%x merged=%lu",
+            dumped, (unsigned long long)iter->first, entry.m_valid_mask,
+            (unsigned long)entry.m_list.size());
     unsigned sample = 0;
-    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
-         it != entry.m_list.end() && sample < 3; ++it, ++sample) {
-      const mem_fetch *mf = *it;
+    for (std::list<mshr_entry::request_debug_info>::const_iterator it =
+             entry.m_debug_list.begin();
+         it != entry.m_debug_list.end() && sample < 3; ++it, ++sample) {
       fprintf(fp,
-              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
-              sample,
-              mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
-              mf ? mf->get_wid() : 0,
-              mf ? (unsigned long long)mf->get_pc() : 0,
-              mf ? (unsigned long long)mf->get_addr() : 0,
-              mf ? mf->get_tlb_request_cycle() : 0);
-      if (mf && current_cycle > 0 && mf->get_tlb_request_cycle() > 0 &&
-          current_cycle >= mf->get_tlb_request_cycle()) {
+              " mf%u={ptr=%p uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
+              sample, (void *)it->mf_ptr, it->uid, it->sid, it->wid,
+              (unsigned long long)it->pc, (unsigned long long)it->addr,
+              it->tlb_req_cycle);
+      if (current_cycle > 0 && it->tlb_req_cycle > 0 &&
+          current_cycle >= it->tlb_req_cycle) {
         fprintf(fp, " age=%llu",
-                current_cycle - mf->get_tlb_request_cycle());
+                current_cycle - it->tlb_req_cycle);
       }
       fprintf(fp, "}");
     }
@@ -4124,27 +4390,23 @@ void tlb_mshr_table::deadlock_debug_dump(FILE *fp,
        iter != m_compressed_data.end() && dumped < max_entries; ++iter, ++dumped) {
     const mshr_entry &entry = iter->second;
     fprintf(fp,
-            "  MSHR[%u] comp base=0x%llx stride=0x%llx ready=%u merged=%lu walk_vpn=0x%llx mask=0x%x",
+            "  MSHR[%u] comp base=0x%llx stride=%d mask=0x%x merged=%lu",
             dumped, (unsigned long long)iter->first.base_vpn,
-            (unsigned long long)iter->first.stride, entry.m_ready ? 1 : 0,
-            (unsigned long)entry.m_list.size(),
-            (unsigned long long)entry.m_walk_vpn, entry.m_valid_mask);
+            iter->first.stride, entry.m_valid_mask,
+            (unsigned long)entry.m_list.size());
     unsigned sample = 0;
-    for (std::list<mem_fetch *>::const_iterator it = entry.m_list.begin();
-         it != entry.m_list.end() && sample < 3; ++it, ++sample) {
-      const mem_fetch *mf = *it;
+    for (std::list<mshr_entry::request_debug_info>::const_iterator it =
+             entry.m_debug_list.begin();
+         it != entry.m_debug_list.end() && sample < 3; ++it, ++sample) {
       fprintf(fp,
-              " mf%u={uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
-              sample,
-              mf ? mf->get_request_uid() : 0, mf ? mf->get_sid() : 0,
-              mf ? mf->get_wid() : 0,
-              mf ? (unsigned long long)mf->get_pc() : 0,
-              mf ? (unsigned long long)mf->get_addr() : 0,
-              mf ? mf->get_tlb_request_cycle() : 0);
-      if (mf && current_cycle > 0 && mf->get_tlb_request_cycle() > 0 &&
-          current_cycle >= mf->get_tlb_request_cycle()) {
+              " mf%u={ptr=%p uid=%u sid=%u wid=%u pc=0x%llx addr=0x%llx tlb_req_cycle=%llu",
+              sample, (void *)it->mf_ptr, it->uid, it->sid, it->wid,
+              (unsigned long long)it->pc, (unsigned long long)it->addr,
+              it->tlb_req_cycle);
+      if (current_cycle > 0 && it->tlb_req_cycle > 0 &&
+          current_cycle >= it->tlb_req_cycle) {
         fprintf(fp, " age=%llu",
-                current_cycle - mf->get_tlb_request_cycle());
+                current_cycle - it->tlb_req_cycle);
       }
       fprintf(fp, "}");
     }

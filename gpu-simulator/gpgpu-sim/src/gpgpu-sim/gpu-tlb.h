@@ -680,8 +680,8 @@ class tlb_mshr_table {
   // Get next ready request.
   mem_fetch *next_access();
 
-  // Check for ready entries.
-  bool access_ready() const { return !m_current_response.empty(); }
+  // Check for ready entries (mfs whose index has been erased).
+  bool access_ready() const { return !m_ready_mfs.empty(); }
 
   // Get number of entries currently in use.
   unsigned get_num_entries() const {
@@ -690,6 +690,18 @@ class tlb_mshr_table {
 
   // Return all VPNs with non-ready MSHR entries (for proactive orphan recovery).
   std::vector<new_addr_type> get_pending_vpns() const;
+
+  // Return every participating VPN of every still-pending compressed entry
+  // (each entry contributes one VPN per still-set bit of its Valid Mask).
+  // Used by tlb_tag_array::cycle() to sweep for orphans that might have
+  // slipped past the per-index Erase path.
+  std::vector<new_addr_type> get_pending_compressed_walk_vpns() const;
+
+  // Force-remove the compressed entry that owns `walk_vpn`, dropping all of
+  // its participating VPN→tag mappings. Safe to call only after the caller
+  // has confirmed the entry is orphaned (translation already available in
+  // tags / no walk pending in the backend).
+  void force_clear_compressed_walk_vpn(new_addr_type walk_vpn);
 
   // Return all currently active VPNs (for MSHR occupancy sampling).
   std::vector<new_addr_type> get_active_vpns() const;
@@ -718,12 +730,35 @@ class tlb_mshr_table {
   };
 
   struct mshr_entry {
-    std::list<mem_fetch *> m_list;
-    bool m_ready;
+    // Each merged request is tagged with the index it targeted in the
+    // compressed group. For baseline entries the index is always 0.
+    // Paper §5.3: completion path uses Index to reset the corresponding bit
+    // of Valid Mask; subscribers tied to that index are then replayed.
+    std::list<std::pair<mem_fetch *, unsigned> > m_list;
+    struct request_debug_info {
+      request_debug_info()
+          : mf_ptr(NULL),
+            uid(0),
+            sid(0),
+            wid(0),
+            pc(0),
+            addr(0),
+            tlb_req_cycle(0) {}
+
+      mem_fetch *mf_ptr;
+      unsigned uid;
+      unsigned sid;
+      unsigned wid;
+      new_addr_type pc;
+      new_addr_type addr;
+      unsigned long long tlb_req_cycle;
+    };
+    std::list<request_debug_info> m_debug_list;  // parallel to m_list
     bool m_is_compressed;
-    new_addr_type m_walk_vpn;
     new_addr_type m_base_vpn;
     int m_stride;
+    // Bit i = 1 iff index i is still in flight (paper §5.3 Valid Mask).
+    // Entry is freed only when m_valid_mask becomes 0 and m_list is empty.
     unsigned m_valid_mask;
   };
 
@@ -735,10 +770,30 @@ class tlb_mshr_table {
 
   // LATC-style compressed entries keyed by <base_vpn, stride>.
   compressed_table m_compressed_data;
+  // Every participating VPN of a compressed entry is registered here so a
+  // PTW completion for ANY of the entry's indices routes back to its tag.
+  // Populated on both allocation and merge in add(); entries are removed as
+  // each index is erased (per-index Erase semantics from Algorithm 1).
   std::map<new_addr_type, compressed_tag> m_walk_vpn_to_compressed_tag;
 
-  // Ready queue stores the walk VPN token for either baseline or compressed entry.
-  std::list<new_addr_type> m_current_response;
+  // Per-index Erase moves mfs from m_list into m_ready_mfs as their index's
+  // PTW completion arrives. next_access() drains this queue. Replaces the
+  // old m_current_response (which keyed by entry-wide walk_vpn).
+  std::list<mem_fetch *> m_ready_mfs;
+
+  // Compute index i s.t. base_vpn + stride*i == vpn, or -1 if not
+  // representable (non-multiple, out of [0,31], or stride mismatch).
+  static int compute_index(new_addr_type vpn, new_addr_type base_vpn,
+                            int stride);
+
+  static mshr_entry::request_debug_info make_request_debug_info(mem_fetch *mf);
+  void log_compressed_event(const char *event, new_addr_type vpn,
+                            const compressed_tag &tag,
+                            const mshr_entry &entry,
+                            const mshr_entry::request_debug_info *req,
+                            bool force) const;
+  void log_compressed_lookup_miss(const char *event,
+                                  new_addr_type vpn) const;
 };
 
 // TLB bandwidth/port management
@@ -1017,6 +1072,7 @@ class tlb_tag_array {
   unsigned long long m_latpc_total_fill_vpns;
   unsigned long long m_latpc_demand_fills;
   unsigned long long m_latpc_prefetch_fills;
+  unsigned long long m_latpc_compressed_orphan_clears;  // Option 3 recovery
   std::map<new_addr_type, unsigned long long> m_last_evicted_cycle_by_vpn;
   bool m_enable_dead_entry_stats;
   unsigned long long m_dead_entry_miss_count;
