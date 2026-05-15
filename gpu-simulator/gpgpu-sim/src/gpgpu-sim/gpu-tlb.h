@@ -774,7 +774,13 @@ class tlb_mshr_table {
   // PTW completion for ANY of the entry's indices routes back to its tag.
   // Populated on both allocation and merge in add(); entries are removed as
   // each index is erased (per-index Erase semantics from Algorithm 1).
-  std::map<new_addr_type, compressed_tag> m_walk_vpn_to_compressed_tag;
+  // multimap: a single demand VPN can legitimately participate in multiple
+  // compressed entries (different (base, stride) interpretations across warp
+  // instructions). Using a plain map caused later add()s to silently
+  // overwrite earlier mappings, orphaning the prior compressed entry and
+  // pinning the L1 MSHR until deadlock (observed on lonestar-sssp).
+  std::multimap<new_addr_type, compressed_tag>
+      m_walk_vpn_to_compressed_tag;
 
   // Per-index Erase moves mfs from m_list into m_ready_mfs as their index's
   // PTW completion arrives. next_access() drains this queue. Replaces the

@@ -4096,7 +4096,19 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
       entry.m_valid_mask |= mshr_index_to_bit(key.index);
       // Paper-faithful: register every participating VPN so a PTW
       // completion for ANY index of this entry routes back to it.
-      m_walk_vpn_to_compressed_tag[vpn] = tag;
+      // Multimap dedupe: skip if this exact (vpn, tag) is already mapped.
+      {
+        auto range = m_walk_vpn_to_compressed_tag.equal_range(vpn);
+        bool already = false;
+        for (auto it = range.first; it != range.second; ++it) {
+          if (it->second.base_vpn == tag.base_vpn &&
+              it->second.stride == tag.stride) {
+            already = true;
+            break;
+          }
+        }
+        if (!already) m_walk_vpn_to_compressed_tag.insert({vpn, tag});
+      }
       log_compressed_event("MERGE", vpn, tag, entry, &debug_info, false);
       return;
     }
@@ -4113,7 +4125,19 @@ void tlb_mshr_table::add(new_addr_type vpn, mem_fetch *mf,
     // Paper Algorithm 1 line 11: only the current request's bit at alloc.
     new_entry.m_valid_mask = mshr_index_to_bit(key.index);
     m_compressed_data[tag] = new_entry;
-    m_walk_vpn_to_compressed_tag[vpn] = tag;
+    // Multimap dedupe at alloc (same vpn may already be in a different entry).
+    {
+      auto range = m_walk_vpn_to_compressed_tag.equal_range(vpn);
+      bool already = false;
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.base_vpn == tag.base_vpn &&
+            it->second.stride == tag.stride) {
+          already = true;
+          break;
+        }
+      }
+      if (!already) m_walk_vpn_to_compressed_tag.insert({vpn, tag});
+    }
     log_compressed_event("ALLOC", vpn, tag, m_compressed_data[tag],
                          &debug_info, false);
     return;
@@ -4181,7 +4205,15 @@ void tlb_mshr_table::remove(new_addr_type vpn, mem_fetch *mf,
     }
     if (!any_left_at_index) {
       entry.m_valid_mask &= ~mshr_index_to_bit(removed_index);
-      m_walk_vpn_to_compressed_tag.erase(vpn);
+      // Multimap: erase only THIS (vpn, tag) pair, not all entries for vpn.
+      auto range = m_walk_vpn_to_compressed_tag.equal_range(vpn);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.base_vpn == tag.base_vpn &&
+            it->second.stride == tag.stride) {
+          m_walk_vpn_to_compressed_tag.erase(it);
+          break;
+        }
+      }
     }
 
     if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
@@ -4256,7 +4288,17 @@ void tlb_mshr_table::clear_entry(new_addr_type vpn, const request_key &key) {
         if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
       }
     }
-    m_walk_vpn_to_compressed_tag.erase(vpn);
+    // Multimap: erase only THIS (vpn, tag) pair, not all entries for vpn.
+    {
+      auto range = m_walk_vpn_to_compressed_tag.equal_range(vpn);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.base_vpn == tag.base_vpn &&
+            it->second.stride == tag.stride) {
+          m_walk_vpn_to_compressed_tag.erase(it);
+          break;
+        }
+      }
+    }
     log_compressed_event("CLEAR_ENTRY", vpn, tag, entry, NULL, true);
 
     if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
@@ -4293,59 +4335,71 @@ void tlb_mshr_table::mark_ready(new_addr_type vpn) {
     return;
   }
 
-  std::map<new_addr_type, compressed_tag>::iterator walk_it =
-      m_walk_vpn_to_compressed_tag.find(vpn);
-  if (walk_it == m_walk_vpn_to_compressed_tag.end()) {
+  // Multimap: a VPN can legitimately participate in multiple compressed
+  // entries (different (base, stride) groups). Iterate ALL matching tags
+  // and clear each entry's bit for this VPN's index. Without this, the
+  // earlier alloc's mapping could be silently overwritten by a later
+  // alloc for the same VPN, orphaning the prior entry forever (the
+  // lonestar-sssp deadlock signature).
+  auto range = m_walk_vpn_to_compressed_tag.equal_range(vpn);
+  if (range.first == range.second) {
     log_compressed_lookup_miss("MARK_READY_MISS", vpn);
     return;
   }
 
-  compressed_table::iterator comp_iter =
-      m_compressed_data.find(walk_it->second);
-  if (comp_iter == m_compressed_data.end()) {
-    log_compressed_lookup_miss("MARK_READY_STALE_WALK_MAP", vpn);
-    m_walk_vpn_to_compressed_tag.erase(walk_it);
-    return;
-  }
+  bool any_cleared = false;
+  for (auto walk_it = range.first; walk_it != range.second; ) {
+    const compressed_tag tag = walk_it->second;
+    compressed_table::iterator comp_iter = m_compressed_data.find(tag);
+    if (comp_iter == m_compressed_data.end()) {
+      log_compressed_lookup_miss("MARK_READY_STALE_WALK_MAP", vpn);
+      walk_it = m_walk_vpn_to_compressed_tag.erase(walk_it);
+      continue;
+    }
 
-  mshr_entry &entry = comp_iter->second;
-  const int index = compute_index(vpn, entry.m_base_vpn, entry.m_stride);
-  if (index < 0 ||
-      (entry.m_valid_mask & mshr_index_to_bit((unsigned)index)) == 0) {
-    log_compressed_event("MARK_READY_DUP", vpn, walk_it->second, entry, NULL,
-                         true);
-    // Index already cleared — keep the map entry consistent.
-    m_walk_vpn_to_compressed_tag.erase(walk_it);
-    return;
-  }
+    mshr_entry &entry = comp_iter->second;
+    const int index = compute_index(vpn, entry.m_base_vpn, entry.m_stride);
+    if (index < 0 ||
+        (entry.m_valid_mask & mshr_index_to_bit((unsigned)index)) == 0) {
+      log_compressed_event("MARK_READY_DUP", vpn, tag, entry, NULL, true);
+      // Index already cleared — drop the stale mapping and continue.
+      walk_it = m_walk_vpn_to_compressed_tag.erase(walk_it);
+      continue;
+    }
 
-  // Clear bit for this index (paper §5.3: "use the index value to reset the
-  // corresponding bit of Valid Mask").
-  entry.m_valid_mask &= ~mshr_index_to_bit((unsigned)index);
+    // Clear bit for this index (paper §5.3 ❹).
+    entry.m_valid_mask &= ~mshr_index_to_bit((unsigned)index);
 
-  // Move all mfs at this index from m_list onto m_ready_mfs.
-  std::list<mshr_entry::request_debug_info>::iterator dbg_it =
-      entry.m_debug_list.begin();
-  for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
-           entry.m_list.begin();
-       it != entry.m_list.end(); ) {
-    if (it->second == (unsigned)index) {
-      m_ready_mfs.push_back(it->first);
-      it = entry.m_list.erase(it);
-      if (dbg_it != entry.m_debug_list.end())
-        dbg_it = entry.m_debug_list.erase(dbg_it);
-    } else {
-      ++it;
-      if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
+    // Move all mfs at this index from m_list onto m_ready_mfs.
+    std::list<mshr_entry::request_debug_info>::iterator dbg_it =
+        entry.m_debug_list.begin();
+    for (std::list<std::pair<mem_fetch *, unsigned> >::iterator it =
+             entry.m_list.begin();
+         it != entry.m_list.end(); ) {
+      if (it->second == (unsigned)index) {
+        m_ready_mfs.push_back(it->first);
+        it = entry.m_list.erase(it);
+        if (dbg_it != entry.m_debug_list.end())
+          dbg_it = entry.m_debug_list.erase(dbg_it);
+      } else {
+        ++it;
+        if (dbg_it != entry.m_debug_list.end()) ++dbg_it;
+      }
+    }
+
+    log_compressed_event("MARK_READY", vpn, tag, entry, NULL, false);
+    any_cleared = true;
+
+    // Erase this (vpn, tag) mapping; the index is resolved.
+    walk_it = m_walk_vpn_to_compressed_tag.erase(walk_it);
+
+    if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
+      m_compressed_data.erase(comp_iter);
     }
   }
 
-  m_walk_vpn_to_compressed_tag.erase(walk_it);
-  log_compressed_event("MARK_READY", vpn, comp_iter->first, entry, NULL,
-                       false);
-
-  if (entry.m_valid_mask == 0 && entry.m_list.empty()) {
-    m_compressed_data.erase(comp_iter);
+  if (!any_cleared) {
+    log_compressed_lookup_miss("MARK_READY_NO_BITS_CLEARED", vpn);
   }
 }
 
@@ -4372,8 +4426,10 @@ std::vector<new_addr_type> tlb_mshr_table::get_pending_compressed_walk_vpns()
 
 void tlb_mshr_table::force_clear_compressed_walk_vpn(
     new_addr_type walk_vpn) {
-  std::map<new_addr_type, compressed_tag>::iterator walk_it =
-      m_walk_vpn_to_compressed_tag.find(walk_vpn);
+  // Multimap: this VPN may have multiple registered tags. Pick the first
+  // matching one to identify the entry to force-clear; the loop below then
+  // strips every (vpn', tag) pair whose tag matches the entry we erase.
+  auto walk_it = m_walk_vpn_to_compressed_tag.find(walk_vpn);
   if (walk_it == m_walk_vpn_to_compressed_tag.end()) return;
 
   const compressed_tag tag = walk_it->second;
@@ -4381,11 +4437,10 @@ void tlb_mshr_table::force_clear_compressed_walk_vpn(
   if (comp_iter != m_compressed_data.end()) {
     log_compressed_event("FORCE_CLEAR", walk_vpn, tag, comp_iter->second, NULL,
                          true);
-    // Unregister every other participating VPN of this entry, so probe() and
-    // future completions stop pointing at a stale tag.
+    // Unregister every (vpn', tag) pair whose tag matches this entry, so
+    // probe() and future completions stop pointing at a stale tag.
     const mshr_entry &entry = comp_iter->second;
-    for (std::map<new_addr_type, compressed_tag>::iterator it =
-             m_walk_vpn_to_compressed_tag.begin();
+    for (auto it = m_walk_vpn_to_compressed_tag.begin();
          it != m_walk_vpn_to_compressed_tag.end(); ) {
       if (it->second.base_vpn == entry.m_base_vpn &&
           it->second.stride == entry.m_stride) {
