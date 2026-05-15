@@ -1471,6 +1471,9 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_ctf_enabled = false;
   m_ctf_n = 2;
   m_ctf_fills = 0;
+  m_ctf_hits = 0;
+  m_ctf_demand_evictions = 0;
+  m_ctf_ctf_evictions = 0;
   m_current_cycle = 0;
   m_lookup_latency_remaining = 0;
   m_page_fault_latency_4kb = 0;
@@ -1884,6 +1887,8 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
     // TLB HIT
     m_entries[entry_idx].m_last_access_time = cycle;
     // A real demand access has touched this entry — no longer a speculative CTF fill.
+    if (m_entries[entry_idx].m_is_ctf_fill && !m_is_l1_tlb)
+      m_ctf_hits++;
     m_entries[entry_idx].m_is_ctf_fill = false;
     if (count_local_counter_event) {
       m_hit_count++;
@@ -2769,19 +2774,22 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
           new_addr_type neighbor_ppn = ppn + i;
           // Skip if neighbor already present — avoid redundant eviction of live entries
           if (find_entry(neighbor_vpn) >= 0) continue;
-          // Pre-check: only install if there is a free slot or a CTF-marked victim in
-          // the set that maps to neighbor_vpn.  This prevents CTF from evicting demand
-          // entries in capacity-bound workloads (e.g. atax/mvt).
+          // Pre-check: only install if there is a strictly free (invalid) slot.
+          // Allowing CTF→CTF evictions (old: || m_is_ctf_fill) caused 99.9% of all
+          // CTF evictions to be CTF→CTF in capacity-bound workloads like mvt, with 0%
+          // hit rate. Each CTF→CTF eviction seeds the evicted VPN as a dead-entry
+          // candidate, creating an oscillation (protect→expire→re-seed→re-protect) that
+          // prevents O3 from settling the TLB. Restricting to invalid-only stops this.
           unsigned nb_set = get_set_index(neighbor_vpn);
           bool ctf_victim_available = false;
           for (unsigned w = 0; w < m_config.get_num_ways(); w++) {
             unsigned idx = get_entry_index(nb_set, w);
-            if (!m_entries[idx].m_valid || m_entries[idx].m_is_ctf_fill) {
+            if (!m_entries[idx].m_valid) {
               ctf_victim_available = true;
               break;
             }
           }
-          if (!ctf_victim_available) continue;  // All slots are demand entries — skip
+          if (!ctf_victim_available) continue;  // No free slot — skip to avoid CTF→CTF churn
           // Install with timestamp=0 so CTF entries are LRU relative to demand entries.
           allocate_entry(neighbor_vpn, neighbor_ppn, 0, false, true);
           m_ctf_fills++;
@@ -3024,6 +3032,11 @@ void tlb_tag_array::print(FILE *fp) const {
       fprintf(fp, "\n--- Contiguous TLB Fill (CTF / S7) ---\n");
       fprintf(fp, "CTFEnabled: 1  CTFN: %u\n", m_ctf_n);
       fprintf(fp, "CTFFills: %llu\n", m_ctf_fills);
+      fprintf(fp, "CTFHits: %llu  (%.1f%% of fills)\n",
+              m_ctf_hits,
+              m_ctf_fills > 0 ? 100.0 * m_ctf_hits / m_ctf_fills : 0.0);
+      fprintf(fp, "CTFDemandEvictions: %llu  CTFCTFEvictions: %llu\n",
+              m_ctf_demand_evictions, m_ctf_ctf_evictions);
     }
 
     if (m_stats && use_forwarded_l2_counters) {
@@ -3746,7 +3759,12 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
     }
     bloom_insert(m_entries[entry_idx].m_vpn);
     // Exact eviction history for stats (L2 only): remember this VPN was evicted.
-    if (!m_is_l1_tlb) m_evicted_vpn_set_stats.insert(m_entries[entry_idx].m_vpn);
+    if (!m_is_l1_tlb) {
+      m_evicted_vpn_set_stats.insert(m_entries[entry_idx].m_vpn);
+      bool victim_is_ctf = m_entries[entry_idx].m_is_ctf_fill;
+      if (victim_is_ctf && is_ctf_fill)  m_ctf_ctf_evictions++;
+      if (victim_is_ctf && !is_ctf_fill) m_ctf_demand_evictions++;
+    }
   }
 
   // Allocate entry

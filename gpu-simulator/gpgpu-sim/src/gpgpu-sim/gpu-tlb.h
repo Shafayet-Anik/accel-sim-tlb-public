@@ -1107,7 +1107,10 @@ class tlb_tag_array {
   // S7: CTF (Contiguous TLB Fill) — install spatially-adjacent entries on PTW completion
   bool m_ctf_enabled;
   unsigned m_ctf_n;              // number of adjacent entries to prefill (default 2)
-  unsigned long long m_ctf_fills; // stat: number of CTF neighbor entries installed
+  unsigned long long m_ctf_fills;           // stat: CTF neighbor entries installed
+  unsigned long long m_ctf_hits;            // stat: CTF entries served a demand hit before eviction
+  unsigned long long m_ctf_demand_evictions;// stat: demand fill evicted a CTF entry
+  unsigned long long m_ctf_ctf_evictions;   // stat: CTF fill evicted another CTF entry
 
   // Current cycle
   unsigned long long m_current_cycle;
