@@ -2001,12 +2001,55 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
 
       bool mshr_avail = !m_mshrs->full(vpn, req_key);
       if (mshr_avail) {
-        // Merge with in-flight L1 MSHR entry; do not re-forward to L2.
+        // Merge with in-flight L1 MSHR entry.
         m_mshrs->add(vpn, mf, req_key);
         if (req_key.use_compression) {
           m_latpc_compressed_group_merges++;
         }
         m_mshr_hits++;
+
+        // Paper §5.3 ❷: LATC may coalesce multiple sibling-VPN misses into
+        // one compressed L1 MSHR entry, but each miss must still be
+        // forwarded to L2 so its PTW runs. Without this, sibling VPNs are
+        // invisible to L2 — the orphan-recovery sweep then has to clean
+        // up entire compressed entries that never get translated
+        // (nw-rodinia FORCE_CLEAR signature). Non-compressed merges keep
+        // the legacy optimization: L2 already tracks the exact VPN via
+        // the alloc that opened the merge target, no need to re-forward.
+        if (req_key.use_compression) {
+          const enum tlb_request_status l2_probe2 = m_l2_tlb->probe(vaddr);
+          m_l2_tlb->record_probe(l2_probe2 == TLB_HIT);
+          const enum tlb_request_status l2_st = m_l2_tlb->access(vaddr, mf,
+                                                                  cycle);
+          if (l2_probe2 == TLB_HIT || l2_st == TLB_HIT) {
+            const new_addr_type ppn = m_l2_tlb->get_ppn(vpn);
+            fill_from_l2(vpn, ppn, cycle);
+            m_l2_hit_count++;
+            m_mshrs->remove(vpn, mf, req_key);
+            update_stats(false, true, false, count_unique_l1_access);
+            if (mf->get_tlb_request_cycle() > 0) {
+              m_total_tlb_reservation_cycles +=
+                  (cycle - mf->get_tlb_request_cycle());
+            }
+            return return_status(TLB_HIT);
+          }
+          if (l2_st == TLB_MISS_PENDING || l2_st == TLB_MISS) {
+            m_stall_count++;
+            update_stats(false, false, true, count_unique_l1_access);
+            if (mf->get_tlb_request_cycle() > 0) {
+              m_total_tlb_reservation_cycles +=
+                  (cycle - mf->get_tlb_request_cycle());
+            }
+            return return_status(TLB_MISS_PENDING);
+          }
+          // L2 reservation fail — roll back the merge so we don't strand
+          // an MSHR entry with no backing PTW.
+          m_mshrs->remove(vpn, mf, req_key);
+          m_stall_count++;
+          update_stats(false, false, true, count_unique_l1_access);
+          return return_status(l2_st);
+        }
+
         m_stall_count++;
         update_stats(false, false, true, count_unique_l1_access);
         if (mf->get_tlb_request_cycle() > 0) {
@@ -2681,12 +2724,17 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
     emit_latp_trace("complete", current_cycle, completed_walk.walk_vpn,
                     completed_walk.latp_info, completed_walk.fill_vpns);
 
-    m_latpc_completed_walks++;
-    m_latpc_total_fill_vpns += fill_count;
-    m_latpc_demand_fills++;
-    if (fill_count > 1) {
-      m_latpc_completed_expanded_walks++;
-      m_latpc_prefetch_fills += (fill_count - 1);
+    // Only accumulate LATPC walk stats when a LATPC mode is active;
+    // otherwise these counters pollute the LATPC stats block in baseline
+    // (non-LATPC) runs.
+    if (m_latpc_config.latp_enabled() || m_latpc_config.latc_enabled()) {
+      m_latpc_completed_walks++;
+      m_latpc_total_fill_vpns += fill_count;
+      m_latpc_demand_fills++;
+      if (fill_count > 1) {
+        m_latpc_completed_expanded_walks++;
+        m_latpc_prefetch_fills += (fill_count - 1);
+      }
     }
 
     for (size_t fill_idx = 0; fill_idx < fill_count; ++fill_idx) {
@@ -2741,8 +2789,25 @@ void tlb_tag_array::cycle(unsigned long long current_cycle) {
       }
     }
 
-    if (m_mshrs && m_mshrs->probe(completed_walk.walk_vpn)) {
-      m_mshrs->mark_ready(completed_walk.walk_vpn);
+    // Paper §5.3 / Algorithm 1: each PTE return is one Erase keyed on its
+    // own VPN. When LATP is active, a single PTW walk fills multiple PTEs
+    // (fill_vpns), and EVERY one of them may correspond to a still-set
+    // Valid Mask bit in a compressed L1 MSHR entry. Notifying only the
+    // primary walk_vpn would leave sibling indices stuck — which orphan
+    // recovery would then have to clean up (the nw-rodinia symptom).
+    // When LATP is off, fill_count == 1 with fill_vpns[0] == walk_vpn,
+    // so the legacy single-notify path is preserved.
+    if (m_mshrs) {
+      if (m_latpc_config.latp_enabled()) {
+        for (size_t fill_idx = 0; fill_idx < fill_count; ++fill_idx) {
+          const new_addr_type fv = completed_walk.fill_vpns[fill_idx];
+          if (m_mshrs->probe(fv)) {
+            m_mshrs->mark_ready(fv);
+          }
+        }
+      } else if (m_mshrs->probe(completed_walk.walk_vpn)) {
+        m_mshrs->mark_ready(completed_walk.walk_vpn);
+      }
     }
 
     // Note: The waiting mem_fetch requests are handled by the caller
@@ -3872,17 +3937,32 @@ tlb_mshr_table::~tlb_mshr_table() {
 // Compute index i such that base_vpn + stride*i == vpn (paper Alg.1 line 4/16
 // tag comparison: (Stride*Index + E.BaseVPN) = VPN). Returns -1 if vpn cannot
 // be expressed as a valid index of this group.
+//
+// Implementation note: the regularity detector encodes stride in a 9-bit
+// field (paper §5.2). Strides whose unsigned value is in [256, 511] get
+// sign-extended to negative ints when stored in our `int m_stride` member,
+// but base_vpn was computed by the detector using the unsigned 9-bit value
+// (e.g. stored stride=-254 with actual stride=+258 → base + 258*1 = vpn).
+// An algorithmic delta/stride form trips over that mismatch. Brute-force
+// the 32-index search and probe both the stored stride and its ±512
+// wraparounds — cheap (≤96 iterations per completion) and immune to
+// sign / wraparound / modular-arithmetic quirks.
 int tlb_mshr_table::compute_index(new_addr_type vpn,
                                   new_addr_type base_vpn, int stride) {
   if (stride == 0) {
     return (vpn == base_vpn) ? 0 : -1;
   }
-  long long delta =
-      (long long)vpn - (long long)base_vpn;
-  if (delta % (long long)stride != 0) return -1;
-  long long idx = delta / (long long)stride;
-  if (idx < 0 || idx >= 32) return -1;
-  return (int)idx;
+  const int candidates[3] = {stride, stride + 512, stride - 512};
+  for (int c = 0; c < 3; ++c) {
+    const long long s = candidates[c];
+    if (s == 0) continue;
+    for (int i = 0; i < 32; ++i) {
+      if ((new_addr_type)((long long)base_vpn + s * i) == vpn) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 bool tlb_mshr_table::probe(new_addr_type vpn) const {
