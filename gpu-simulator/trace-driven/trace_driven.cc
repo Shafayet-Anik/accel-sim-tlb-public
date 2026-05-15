@@ -648,9 +648,17 @@ void trace_shader_core_ctx::maybe_finalize_exhausted_warp(
       static_cast<trace_shd_warp_t *>(m_warp[warp_id]);
   if (!trace_warp->trace_done() || m_warp[warp_id]->done_exit()) return;
 
-  bool inst_done = !m_warp[warp_id]->inst_in_pipeline();
   bool stores_done = m_warp[warp_id]->stores_done();
-  if (!inst_done || !stores_done || !no_pending_writes) return;
+  if (!stores_done || !no_pending_writes) return;
+
+  // A trace-exhausted warp stuck at a barrier may have the bar.sync itself
+  // still tracked as in-pipeline — the barrier is what's holding it, not
+  // real work. Allow finalization in that case so warp_exit() can release
+  // the CTA barrier. For non-barrier exhaustion still require a drained
+  // pipeline to avoid finalizing a warp with in-flight real work.
+  bool at_barrier = warp_waiting_at_barrier(warp_id);
+  bool inst_done = !m_warp[warp_id]->inst_in_pipeline();
+  if (!inst_done && !at_barrier) return;
 
   bool transitioned_to_functional_done = false;
   if (!m_warp[warp_id]->functional_done()) {
@@ -662,7 +670,7 @@ void trace_shader_core_ctx::maybe_finalize_exhausted_warp(
     transitioned_to_functional_done = true;
   }
 
-  if (transitioned_to_functional_done || warp_waiting_at_barrier(warp_id)) {
+  if (transitioned_to_functional_done || at_barrier) {
     m_barriers.warp_exit(warp_id);
   }
 }

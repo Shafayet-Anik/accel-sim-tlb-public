@@ -4853,18 +4853,30 @@ void barrier_set_t::warp_exit(unsigned warp_id) {
   // stack to see it has only one entry during exit_impl()
   m_warp_active.reset(warp_id);
 
-  // test for barrier release
+  // The exiting warp is gone — clear its barrier bookkeeping unconditionally.
+  // For the common case (warp wasn't at a barrier) these are already zero and
+  // this is a no-op. For trace-driven exhausted warps that get released by
+  // maybe_finalize_exhausted_warp() while still flagged as waiting at the
+  // CTA barrier, this prevents stale bits from tripping the assertion in
+  // deallocate_barrier() ("at_barrier.any() == false").
+  m_warp_at_barrier.reset(warp_id);
+  for (unsigned i = 0; i < m_max_barriers_per_cta; i++) {
+    m_bar_id_to_warps[i].reset(warp_id);
+  }
+
+  // test for cascading barrier release among the warps that remain
   cta_to_warp_t::iterator w = m_cta_to_warps.begin();
   for (; w != m_cta_to_warps.end(); ++w) {
     if (w->second.test(warp_id) == true) break;
   }
+  if (w == m_cta_to_warps.end()) return;
   warp_set_t warps_in_cta = w->second;
   warp_set_t active = warps_in_cta & m_warp_active;
 
   for (unsigned i = 0; i < m_max_barriers_per_cta; i++) {
     warp_set_t at_a_specific_barrier = warps_in_cta & m_bar_id_to_warps[i];
-    if (at_a_specific_barrier == active) {
-      // all warps have reached barrier, so release waiting warps...
+    if (at_a_specific_barrier == active && active.any()) {
+      // all remaining warps have reached this barrier — release them
       m_bar_id_to_warps[i] &= ~at_a_specific_barrier;
       m_warp_at_barrier &= ~at_a_specific_barrier;
     }
