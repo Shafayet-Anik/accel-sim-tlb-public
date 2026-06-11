@@ -3040,6 +3040,9 @@ void tlb_tag_array::print(FILE *fp) const {
     }
 
     if (m_stats && use_forwarded_l2_counters) {
+      // LatPC convention: count MSHR-coalesced retries as misses (misses + m_mshr_hits).
+      const unsigned long long latpc_misses = misses_to_print + m_mshr_hits;
+
       unsigned long long total_thread_mem_insts =  m_stats->get_total_thread_mem_insts();
       if (total_thread_mem_insts > 0) {
         double mpki_mem_inst =
@@ -3047,13 +3050,21 @@ void tlb_tag_array::print(FILE *fp) const {
         fprintf(fp, "L2_TLB_MPKI_MemInst: %.4f\n", mpki_mem_inst);
         fprintf(fp, "L2_TLB_MPKI_MemInst_Denom: %llu\n",
                 total_thread_mem_insts);
+        double mpki_mem_inst_latpc =
+            (double)latpc_misses / (double)total_thread_mem_insts * 1000.0;
+        fprintf(fp, "L2_TLB_MPKI_MemInst_LatPC: %.4f  (misses+mshr_hits=%llu)\n",
+                mpki_mem_inst_latpc, latpc_misses);
       }
-    
+
       unsigned long long total_gpu_insn = m_stats->get_gpu_tot_sim_insn();
       if (total_gpu_insn > 0) {
         double mpki_gpu =  (double)misses_to_print / (double)total_gpu_insn * 1000.0;
         fprintf(fp, "MPKI: %.4f\n", mpki_gpu);
         fprintf(fp, "MPKI_Denom_GpuTotSimInsn: %llu\n", total_gpu_insn);
+        double mpki_gpu_latpc =
+            (double)latpc_misses / (double)total_gpu_insn * 1000.0;
+        fprintf(fp, "MPKI_LatPC: %.4f  (misses+mshr_hits=%llu)\n",
+                mpki_gpu_latpc, latpc_misses);
       }
 
       unsigned long long total_thread_insts = m_stats->get_total_thread_insts();
@@ -3061,6 +3072,10 @@ void tlb_tag_array::print(FILE *fp) const {
         double mpki = (double)misses_to_print / (double)total_thread_insts * 1000.0;
         fprintf(fp, "MPKI_thread_insts: %.4f\n", mpki);
         fprintf(fp, "MPKI_Denom_thread_Insts: %llu\n", total_thread_insts);
+        double mpki_thread_latpc =
+            (double)latpc_misses / (double)total_thread_insts * 1000.0;
+        fprintf(fp, "MPKI_thread_insts_LatPC: %.4f  (misses+mshr_hits=%llu)\n",
+                mpki_thread_latpc, latpc_misses);
       }
     }
   }
