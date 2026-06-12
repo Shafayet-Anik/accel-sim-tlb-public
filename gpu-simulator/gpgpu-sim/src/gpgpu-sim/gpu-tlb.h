@@ -1030,6 +1030,9 @@ class tlb_tag_array {
   unsigned long long m_access_count;
   unsigned long long m_hit_count;
   unsigned long long m_miss_count;
+  // Per-PC histogram of L2 tag-array miss events (incl. MSHR merges), used to
+  // attribute translation misses to source instructions (e.g., indirect loads).
+  mutable std::map<new_addr_type, unsigned long long> m_miss_pc_hist;
   // Shared-L2 semantic counters: count one forwarded request from L1 once per mem_fetch.
   unsigned long long m_forwarded_access_count;
   unsigned long long m_forwarded_hit_count;

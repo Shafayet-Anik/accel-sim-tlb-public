@@ -2213,6 +2213,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
+      if (!is_l1_tlb && mf) m_miss_pc_hist[mf->get_pc()]++;
       return return_status(TLB_MISS_PENDING);
 
     } else if (!mshr_hit && mshr_avail) {
@@ -2226,6 +2227,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
         if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
         if (!is_l1_tlb) m_miss_count_since_last_sample++;
       }
+      if (!is_l1_tlb && mf) m_miss_pc_hist[mf->get_pc()]++;
 
       // LATP gate: only let the PTW fill multiple VPNs when LATP is on.
       // req_key (for LATC) was already populated from the original reg_info,
@@ -2300,6 +2302,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (mf->get_tlb_request_cycle() > 0) {
         m_total_tlb_reservation_cycles += (cycle - mf->get_tlb_request_cycle());
       }
+      if (!is_l1_tlb && mf) m_miss_pc_hist[mf->get_pc()]++;
       return return_status(TLB_MISS_PENDING);
 
     } else {
@@ -2340,6 +2343,7 @@ enum tlb_request_status tlb_tag_array::access(new_addr_type vaddr,
       if (m_enable_dead_entry_stats) record_dead_entry_miss(vpn, cycle);
       if (!is_l1_tlb) m_miss_count_since_last_sample++;
     }
+    if (!is_l1_tlb && mf) m_miss_pc_hist[mf->get_pc()]++;
 
     // LATP gate: only let the PTW fill multiple VPNs when LATP is on.
     latpc_regularity_info walk_info = reg_info;
@@ -3076,6 +3080,39 @@ void tlb_tag_array::print(FILE *fp) const {
             (double)latpc_misses / (double)total_thread_insts * 1000.0;
         fprintf(fp, "MPKI_thread_insts_LatPC: %.4f  (misses+mshr_hits=%llu)\n",
                 mpki_thread_latpc, latpc_misses);
+      }
+
+      // Warp-level (SASS) instruction denominator. This matches the LATPC
+      // paper's Table 3 convention: for nw-2048 (identical input), misses /
+      // warp insts gives 68.3 vs the paper's 66.26, whereas thread-level
+      // denominators understate MPKI by the active-threads-per-warp factor
+      // (16x for nw, 32x for full-warp workloads).
+      unsigned long long total_warp_insts = m_stats->get_total_warp_insts();
+      if (total_warp_insts > 0) {
+        double mpki_warp =
+            (double)misses_to_print / (double)total_warp_insts * 1000.0;
+        fprintf(fp, "MPKI_warp_insts: %.4f\n", mpki_warp);
+        fprintf(fp, "MPKI_Denom_warp_Insts: %llu\n", total_warp_insts);
+        double mpki_warp_latpc =
+            (double)latpc_misses / (double)total_warp_insts * 1000.0;
+        fprintf(fp, "MPKI_warp_insts_LatPC: %.4f  (misses+mshr_hits=%llu)\n",
+                mpki_warp_latpc, latpc_misses);
+      }
+    }
+
+    // Per-PC miss attribution (top 32), for joining against trace-level
+    // instruction classification (affine vs indirect).
+    if (!m_miss_pc_hist.empty()) {
+      std::vector<std::pair<unsigned long long, new_addr_type>> v;
+      for (const auto &kv : m_miss_pc_hist) v.push_back({kv.second, kv.first});
+      std::sort(v.rbegin(), v.rend());
+      unsigned long long tot = 0;
+      for (const auto &p : v) tot += p.first;
+      fprintf(fp, "L2_TLB_MissPC_Total: %llu (unique PCs: %zu)\n", tot, v.size());
+      for (size_t i = 0; i < v.size() && i < 32; i++) {
+        fprintf(fp, "L2_TLB_MissPC: 0x%llx %llu (%.2f%%)\n",
+                (unsigned long long)v[i].second, v[i].first,
+                100.0 * v[i].first / tot);
       }
     }
   }
