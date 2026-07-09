@@ -3650,16 +3650,19 @@ void tlb_tag_array::tick_mshr_sample(unsigned long long cycle) {
 
 void tlb_tag_array::record_dead_entry_miss(new_addr_type missed_vpn,
                                            unsigned long long cycle) {
-  // L2: use exact eviction-history set — no false negatives/positives.
+  // L2: use exact eviction-history map — no false negatives/positives.
   // L1: fall back to Bloom (32-entry TLB, rare evictions, Bloom never saturates).
+  // Delta (eviction-to-rewalk reuse distance) is exact for L2; the L1 Bloom
+  // filter has no eviction timestamp, so L1 deltas stay 0.
+  unsigned long long delta = 0;
   if (m_is_l1_tlb) {
     if (!bloom_query(missed_vpn)) return;
   } else {
-    if (m_evicted_vpn_set_stats.count(missed_vpn) == 0) return;
+    auto it = m_evicted_vpn_set_stats.find(missed_vpn);
+    if (it == m_evicted_vpn_set_stats.end()) return;
+    delta = (cycle >= it->second) ? (cycle - it->second) : 0;
   }
 
-  // Bloom filter has no eviction timestamp; skip delta computation.
-  const unsigned long long delta = 0;
   const unsigned bin = get_dead_entry_histogram_bin(delta);
   if (bin < m_dead_entry_delta_histogram.size()) {
     m_dead_entry_delta_histogram[bin]++;
