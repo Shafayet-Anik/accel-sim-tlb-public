@@ -3817,7 +3817,7 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
     if (!m_is_l1_tlb) {
       bool victim_is_ctf = m_entries[entry_idx].m_is_ctf_fill;
       if (!victim_is_ctf)
-        m_evicted_vpn_set_stats.insert(m_entries[entry_idx].m_vpn);
+        m_evicted_vpn_set_stats[m_entries[entry_idx].m_vpn] = cycle;
       if (victim_is_ctf && is_ctf_fill)  m_ctf_ctf_evictions++;
       if (victim_is_ctf && !is_ctf_fill) m_ctf_demand_evictions++;
     }
