@@ -31,6 +31,7 @@
 #include <string>
 #include <list>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <zlib.h>
@@ -1105,7 +1106,9 @@ class tlb_tag_array {
   // Independent of the O3 Bloom filter — never reset, so every eviction is
   // remembered until the VPN is re-installed.  Bounded in size by the TLB
   // working set (≤ TLB entries × working-set churn).
-  std::unordered_set<new_addr_type> m_evicted_vpn_set_stats;
+  // Maps evicted VPN -> eviction cycle, so dead-entry re-walks can report
+  // the eviction-to-rewalk delta (reuse distance) in the delta histogram.
+  std::unordered_map<new_addr_type, unsigned long long> m_evicted_vpn_set_stats;
 
   // MSHR occupancy sampling (L2 only)
   std::unordered_set<new_addr_type> m_dead_entry_vpn_set;
