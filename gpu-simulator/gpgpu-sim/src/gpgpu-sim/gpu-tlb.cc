@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <assert.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 #include <sys/stat.h>
@@ -1451,6 +1452,8 @@ tlb_tag_array::tlb_tag_array(const char *name, const tlb_config &config,
   m_enable_dead_entry_protection = false;
   m_dead_entry_protection_skip_count = 0;
   m_dead_entry_protect_cycles = 500000;
+  m_dead_entry_use_event_count = false;
+  m_dead_entry_protect_events = 4;
   m_bloom_bits_count = 8192;
   m_bloom_saturate_test = false;
   m_bloom_bits.assign(m_bloom_bits_count / 64, 0);
@@ -3024,7 +3027,13 @@ void tlb_tag_array::print(FILE *fp) const {
     if (!m_is_l1_tlb && m_enable_dead_entry_protection) {
       fprintf(fp, "\n--- Dead-Entry Eviction Protection (O3) ---\n");
       fprintf(fp, "DeadEntryProtectionEnabled: %d\n", (int)m_enable_dead_entry_protection);
-      fprintf(fp, "DeadEntryProtectionCycles: %u\n", m_dead_entry_protect_cycles);
+      fprintf(fp, "DeadEntryProtectionMode: %s\n",
+              m_dead_entry_use_event_count ? "event_count" : "cycle_deadline");
+      if (m_dead_entry_use_event_count) {
+        fprintf(fp, "DeadEntryProtectEvents: %u\n", m_dead_entry_protect_events);
+      } else {
+        fprintf(fp, "DeadEntryProtectionCycles: %u\n", m_dead_entry_protect_cycles);
+      }
       fprintf(fp, "DeadEntryProtectionSkips: %llu\n", m_dead_entry_protection_skip_count);
       fprintf(fp, "BloomBits: %u  BloomK: %u  HardwareCost: %uB\n",
               m_bloom_bits_count, k_bloom_k, m_bloom_bits_count / 8);
@@ -3426,6 +3435,41 @@ void tlb_tag_array::print(FILE *fp) const {
     fprintf(fp, "\n--- MSHR Occupancy Sampling ---\n");
     fprintf(fp, "MSHROccupancySamples: %zu\n", m_mshr_dead_samples.size());
     fprintf(fp, "MSHROccupancyInterval: %u cycles\n", k_mshr_sample_interval);
+
+    // Burstiness statistics computed from the dead-slot series. Reported as
+    // raw numbers only (mean/std/CV/max) -- NOT an automated Class A/B/C
+    // verdict. Two reference points measured so far (atax, confirmed
+    // interference-driven: CV=0.385; parboil-mri-gridding, confirmed
+    // capacity-driven: CV=0.267) do not separate cleanly enough on CV alone
+    // to justify a hardcoded threshold. Classification should stay a human
+    // judgment call informed by CV together with absolute occupancy level
+    // (mean/total-entries) and max, not an auto-label from this line alone.
+    {
+      double sum = 0.0, sumsq = 0.0;
+      unsigned max_val = 0;
+      for (unsigned v : m_mshr_dead_samples) {
+        sum += v;
+        sumsq += (double)v * (double)v;
+        if (v > max_val) max_val = v;
+      }
+      size_t n = m_mshr_dead_samples.size();
+      double mean = sum / (double)n;
+      double variance = (sumsq / (double)n) - (mean * mean);
+      if (variance < 0.0) variance = 0.0;  // guard against fp rounding
+      double stddev = std::sqrt(variance);
+      double cv = (mean > 0.0) ? (stddev / mean) : 0.0;
+      unsigned total_entries = m_mshrs ? m_mshrs->get_num_entries() : 0;
+      double occ_frac = (total_entries > 0) ? (mean / (double)total_entries * 100.0) : 0.0;
+      fprintf(fp, "MSHRDeadSlotsMean: %.4f\n", mean);
+      fprintf(fp, "MSHRDeadSlotsStd: %.4f\n", stddev);
+      fprintf(fp, "MSHRDeadSlotsCV: %.4f\n", cv);
+      fprintf(fp, "MSHRDeadSlotsMax: %u\n", max_val);
+      if (total_entries > 0) {
+        fprintf(fp, "MSHRDeadSlotsMeanOccupancyPct: %.2f%% (of %u MSHR entries)\n",
+                occ_frac, total_entries);
+      }
+    }
+
     fprintf(fp, "MSHRDeadSlotsTimeSeries:");
     for (unsigned v : m_mshr_dead_samples) fprintf(fp, " %u", v);
     fprintf(fp, "\n");
@@ -3719,6 +3763,7 @@ void tlb_tag_array::reset_protection_marks() {
   if (!m_enable_dead_entry_protection) return;
   for (auto &entry : m_entries) {
     entry.m_protect_until_cycle = 0;
+    entry.m_protect_remaining = 0;
   }
   m_dead_entry_vpn_set.clear();
 }
@@ -3774,7 +3819,10 @@ unsigned tlb_tag_array::find_lru_entry(new_addr_type vpn,
     unsigned unprotected_idx = UINT_MAX;
     for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
       unsigned idx = get_entry_index(set_index, way);
-      if (m_entries[idx].m_protect_until_cycle <= cycle) {
+      bool is_protected = m_dead_entry_use_event_count
+                              ? (m_entries[idx].m_protect_remaining > 0)
+                              : (m_entries[idx].m_protect_until_cycle > cycle);
+      if (!is_protected) {
         if (m_entries[idx].m_last_access_time < unprotected_oldest) {
           unprotected_oldest = m_entries[idx].m_last_access_time;
           unprotected_idx = idx;
@@ -3805,11 +3853,28 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
   // Find victim entry (skips protected entries when O3 is enabled)
   unsigned entry_idx = find_lru_entry(vpn, cycle);
 
+  // Event-count protection: this eviction decision is one "contention event"
+  // for this set. Age down every valid entry's remaining protection so the
+  // window self-normalizes to local contention rate instead of wall-clock
+  // time (removes the resonance risk a fixed-cycle deadline can hit).
+  if (m_enable_dead_entry_protection && m_dead_entry_use_event_count) {
+    unsigned set_index = get_set_index(vpn);
+    for (unsigned way = 0; way < m_config.get_num_ways(); way++) {
+      unsigned idx = get_entry_index(set_index, way);
+      if (m_entries[idx].m_valid && m_entries[idx].m_protect_remaining > 0) {
+        m_entries[idx].m_protect_remaining--;
+      }
+    }
+  }
+
   // If the selected entry is valid, this allocation evicts the current VPN.
   if (m_entries[entry_idx].m_valid && m_entries[entry_idx].m_vpn != vpn) {
     // Track skip count: if the evicted entry was protected, a skip occurred
-    if (m_enable_dead_entry_protection &&
-        m_entries[entry_idx].m_protect_until_cycle > cycle) {
+    bool evicted_was_protected =
+        m_dead_entry_use_event_count
+            ? (m_entries[entry_idx].m_protect_remaining > 0)
+            : (m_entries[entry_idx].m_protect_until_cycle > cycle);
+    if (m_enable_dead_entry_protection && evicted_was_protected) {
       m_dead_entry_protection_skip_count++;
     }
     bloom_insert(m_entries[entry_idx].m_vpn);
@@ -3833,9 +3898,17 @@ void tlb_tag_array::allocate_entry(new_addr_type vpn, new_addr_type ppn,
 
   // O3: protect only dead-entry miss completions from immediate re-eviction
   if (m_enable_dead_entry_protection && is_dead_entry_completion) {
-    m_entries[entry_idx].m_protect_until_cycle = cycle + m_dead_entry_protect_cycles;
+    if (m_dead_entry_use_event_count) {
+      m_entries[entry_idx].m_protect_remaining =
+          (unsigned char)std::min<unsigned>(m_dead_entry_protect_events, 255);
+      m_entries[entry_idx].m_protect_until_cycle = 0;
+    } else {
+      m_entries[entry_idx].m_protect_until_cycle = cycle + m_dead_entry_protect_cycles;
+      m_entries[entry_idx].m_protect_remaining = 0;
+    }
   } else {
     m_entries[entry_idx].m_protect_until_cycle = 0;
+    m_entries[entry_idx].m_protect_remaining = 0;
   }
 
   // Mark whether this entry is a CTF speculative fill (not a demand install).

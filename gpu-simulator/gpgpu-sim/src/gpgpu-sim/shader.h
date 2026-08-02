@@ -1769,6 +1769,9 @@ class shader_core_config : public core_config {
   bool m_ctf_enabled;                        // S7: CTF — install N spatially-adjacent entries on PTW completion
   unsigned m_ctf_n;                          // S7: CTF fill width (number of adjacent entries, default 4)
   unsigned m_dead_entry_protect_cycles;      // R12: O3 protection window length in cycles
+  bool m_dead_entry_use_event_count;         // Event-count protection: replaces cycle deadline with
+                                              // a contention-event counter (removes resonance risk)
+  unsigned m_dead_entry_protect_events;      // Event-count protection window (contention events survived)
   unsigned m_bloom_bits_count;               // R13: Bloom filter size in bits (must be power of 2)
   bool m_bloom_saturate_test;                // R_FP: force bloom_query to always return true
 

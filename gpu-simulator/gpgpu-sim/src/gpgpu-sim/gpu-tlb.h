@@ -78,6 +78,7 @@ struct tlb_entry {
     m_ppn = 0;
     m_last_access_time = 0;
     m_protect_until_cycle = 0;
+    m_protect_remaining = 0;
     m_is_ctf_fill = false;
   }
 
@@ -85,7 +86,9 @@ struct tlb_entry {
   new_addr_type m_vpn;           // Virtual Page Number
   new_addr_type m_ppn;           // Physical Page Number
   unsigned long long m_last_access_time;   // For LRU replacement
-  unsigned long long m_protect_until_cycle; // Dead-entry eviction protection
+  unsigned long long m_protect_until_cycle; // Dead-entry eviction protection (cycle-deadline mode)
+  unsigned char m_protect_remaining;        // Dead-entry eviction protection (event-count mode):
+                                             // contention events remaining before unprotected; 0 = unprotected
   // True while this entry was installed by CTF (contiguous prefetch), not a
   // demand access.  Cleared to false on the first demand hit.  CTF fills skip
   // sets where no invalid or CTF-marked victim exists, so demand entries are
@@ -853,6 +856,12 @@ class tlb_tag_array {
   void set_dead_entry_protect_cycles(unsigned cycles) {
     m_dead_entry_protect_cycles = cycles;
   }
+  void set_dead_entry_use_event_count(bool enabled) {
+    m_dead_entry_use_event_count = enabled;
+  }
+  void set_dead_entry_protect_events(unsigned events) {
+    m_dead_entry_protect_events = events;
+  }
   void set_bloom_bits_count(unsigned n) {
     m_bloom_bits_count = n;
     m_bloom_bits.assign(n / 64, 0);
@@ -1093,6 +1102,13 @@ class tlb_tag_array {
   bool m_enable_dead_entry_protection;
   unsigned long long m_dead_entry_protection_skip_count;
   unsigned m_dead_entry_protect_cycles;     // R12: configurable via -gpgpu_dead_entry_protect_cycles
+  // Event-count protection: an alternative to the fixed-cycle deadline above.
+  // Protects a re-installed dead entry for K contention events (eviction
+  // decisions on its set) rather than N cycles. Self-normalizes to local
+  // contention rate, so it cannot resonate with a workload's periodicity the
+  // way an independent wall-clock deadline can. See -gpgpu_dead_entry_use_event_count.
+  bool m_dead_entry_use_event_count;
+  unsigned m_dead_entry_protect_events;
 
   // Temporal miss arrival sampling (L2 only)
   static const unsigned k_max_samples = 65536;  // cap all time-series vectors to bound memory

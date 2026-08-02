@@ -524,6 +524,8 @@ void trace_gpgpu_sim::createSIMTCluster() {
     m_L2_TLB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
     m_L2_TLB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
     m_L2_TLB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB->set_dead_entry_use_event_count(m_shader_config->m_dead_entry_use_event_count);
+    m_L2_TLB->set_dead_entry_protect_events(m_shader_config->m_dead_entry_protect_events);
     m_L2_TLB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
     m_L2_TLB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
@@ -547,6 +549,8 @@ void trace_gpgpu_sim::createSIMTCluster() {
     m_L2_TLB_2MB->set_dead_entry_protection_enabled(m_shader_config->m_dead_entry_protection);
     m_L2_TLB_2MB->set_ctf_config(m_shader_config->m_ctf_enabled, m_shader_config->m_ctf_n);
     m_L2_TLB_2MB->set_dead_entry_protect_cycles(m_shader_config->m_dead_entry_protect_cycles);
+    m_L2_TLB_2MB->set_dead_entry_use_event_count(m_shader_config->m_dead_entry_use_event_count);
+    m_L2_TLB_2MB->set_dead_entry_protect_events(m_shader_config->m_dead_entry_protect_events);
     m_L2_TLB_2MB->set_bloom_bits_count(m_shader_config->m_bloom_bits_count);
     m_L2_TLB_2MB->set_bloom_saturate_test(m_shader_config->m_bloom_saturate_test);
   }
