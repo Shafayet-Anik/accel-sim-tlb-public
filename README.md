@@ -1,3 +1,14 @@
+> **About this fork.** This repository is a research fork of
+> [Accel-Sim](https://github.com/accel-sim/accel-sim-framework) and
+> [GPGPU-Sim](https://github.com/accel-sim/gpgpu-sim_distribution), released under their
+> original BSD license (see [`LICENSE`](LICENSE) and
+> [`gpu-simulator/gpgpu-sim/COPYRIGHT`](gpu-simulator/gpgpu-sim/COPYRIGHT)). The changes here
+> concern GPU TLB modeling and dead-entry TLB-miss analysis, including the DEPOT
+> (Dead-Entry PrOTection) mechanism and the instrumentation used to characterize dead-entry
+> misses; `git log` shows the details. The original Accel-Sim authors and institutions
+> (Northwestern University, Purdue University, The University of British Columbia) are not
+> affiliated with these modifications and do not endorse them.
+
 # Welcome to the top-level repo of Accel-Sim and AccelWattch
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/accel-sim/accel-sim-framework)  
 [![CI Runs](https://github.com/accel-sim/accel-sim-framework/actions/workflows/main.yml/badge.svg?branch=dev&event=push)](https://github.com/accel-sim/accel-sim-framework/actions/workflows/main.yml)
